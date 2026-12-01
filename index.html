@@ -6992,7 +6992,8 @@ var incompletas = remito.filter(function(r){ return (r.unidadesControladas || 0)
             });
           }
         });
-        ocOrig.savedAt = new Date().toISOString();
+        // 01/12 arreglo A: NO se cambia ocOrig.savedAt. La madre la iguala el GAS (finalizarReposicion → actualizarMadre_)
+        // con un savedAt más nuevo; esta copia de la tablet solo entra si llega antes (mismo savedAt) y no pisa la del GAS.
       }
     }
   } else {
@@ -7288,6 +7289,19 @@ function processScan() {
     // 30/11 bloque C: una caja que pasa lo pedido tampoco se suma (P179: 120 con 60 pedidas), igual que en tareas
     var _uEsteScan = (art.cbSuelto && raw === art.cbSuelto) ? 1 : (linea.cantCaja || 1);
     var _faltaRep = (linea.cantUnidades || 0) - (linea.unidadesControladas || 0);
+    // 01/12: mismo artículo en 2+ lotes → si no entra en esta línea, probar otra línea del mismo código donde sí entre (el orden no importa)
+    if (_uEsteScan > _faltaRep) {
+      var _alt = remito.find(function(r){
+        if (r === linea || String(r.cod).trim() !== artCodNorm) return false;
+        var _u = (art.cbSuelto && raw === art.cbSuelto) ? 1 : (r.cantCaja || 1);
+        return _u <= ((r.cantUnidades || 0) - (r.unidadesControladas || 0));
+      });
+      if (_alt) {
+        linea = _alt;
+        _uEsteScan = (art.cbSuelto && raw === art.cbSuelto) ? 1 : (linea.cantCaja || 1);
+        _faltaRep = (linea.cantUnidades || 0) - (linea.unidadesControladas || 0);
+      }
+    }
     if (_uEsteScan > _faltaRep) {
       showAlert(al, 'err', '⛔ ' + art.desc + ' — Te pasás: faltan ' + _faltaRep + ' u. y esto suma ' + _uEsteScan);
       flashBar('err');
