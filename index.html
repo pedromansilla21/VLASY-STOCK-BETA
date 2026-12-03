@@ -7035,6 +7035,7 @@ var incompletas = remito.filter(function(r){ return (r.unidadesControladas || 0)
   localStorage.removeItem('BETA_oc_en_escaneo');
   var filaParaFinalizar = (CURRENT_USER && CURRENT_USER.filaAlerta) || 1;
    clearTimeout(window._finTimer);
+  window._busy_finalizarControl = false; // 03/12 (A4): fin exitoso → liberar el freno acá (antes lo liberaba updateMetrics)
   fetch(GAS_URL, {
     method: 'POST', mode: 'no-cors',
     body: JSON.stringify({ accion: 'setAlerta', valor: 'FINALIZADO|' + nro + '|' + (ocObj.proveedor||'') + '|' + (todoCompleto ? 'completo' : (_fueraPendFin.length > 0 ? 'fuera de OC' : 'con diferencias')) + '|' + Date.now() + '|' + (ocObj.enviadoPor||''), fila: filaParaFinalizar })
@@ -7105,31 +7106,11 @@ var diff = remito.filter(function(r){ return (r.unidadesControladas || 0) > 0 &&
   var badgeRegistroEl = document.getElementById('badge-registro');
   if (badgeRegistroEl) badgeRegistroEl.textContent = totalCajas;
 
-  // Reflejar en la nube el estado actual del escaneo — no solo cuando todas
-  // las líneas están "perfectas" a la vez (eso hacía que, si te pasabas de
-  // cantidad en una línea, la nube se quedara con la última foto en la que
-  // todo coincidía, mostrándole al admin algo viejo). Ahora se guarda
-  // siempre, tal cual está en este momento. Con un pequeño debounce para no
-  // mandar un guardado a la nube en cada escaneo individual si se escanea
-  // muy rápido.
-    if (lineas > 0 && remitoDatos.ocId && !_cloudSyncTimer) {
-    _cloudSyncTimer = setTimeout(function() {
-      _cloudSyncTimer = null;
-      var id = remitoDatos.ocId;
-      if (!id || !remito || remito.length === 0) return;
-      var ordenes = loadOrdenes();
-      var idx = ordenes.findIndex(function(o){ return o.id === id; });
-      if (idx >= 0 && ordenes[idx].estadoManual !== 'finalizado') {
-        ordenes[idx].lineas       = JSON.parse(JSON.stringify(remito));
-        ordenes[idx].itemsFueraOC = JSON.parse(JSON.stringify(itemsFueraOC));
-        if (remitoDatos.enviadoPor) ordenes[idx].enviadoPor = remitoDatos.enviadoPor;
-        ordenes[idx].savedAt      = new Date().toISOString();
-        saveOrdenes(ordenes);
-        updateBadgeOrdenes();
-      }
-    }, 60000);
-  }
- window._busy_finalizarControl = false;
+  // 03/12 (A4): SACADO el guardado a la nube cada 60 s durante el escaneo
+  // (subía a ORDENES la copia vieja de la madre que la REP ya había bajado → O.C. "bomba").
+  // La sesión local (saveSession) sigue igual: si se corta, se recupera en la misma tablet.
+  // 03/12 (A4): SACADO "window._busy_finalizarControl = false" de acá: liberaba el freno
+  // de doble clic de Finalizar en cualquier render. finalizarControl lo libera en todas sus salidas.
 }
 
 // ──────────────────────────────────────────────
@@ -7333,7 +7314,7 @@ function processScan() {
   if (!linea) {
     // En reposición: no registrar artículos no pedidos — solo avisar y descartar
     if (remitoDatos.esReposicion) {
-      mostrarFeedbackEscaneo('⚠ ' + (art ? (art.desc || art.cod) : raw) + ' — no se pide en esta reposición', 'warn');
+      showToast('⚠ ' + (art ? (art.desc || art.cod) : raw) + ' — no se pide en esta reposición'); // 03/12 (A4): mostrarFeedbackEscaneo no existe
       return;
     }
     // Producto escaneado pero NO está en esta O.C. — registrar para reporte (no se descarta)
@@ -7662,8 +7643,13 @@ async function confirmarAgregarItemFueraOC() {
     // Distribuir unidades restantes entre divisiones que tienen datos pero units=0
     if (_divsSinUnits.length > 0) {
       var _restantes = Math.max(0, (x.unidadesTotal || 0) - _unitsAsignadas);
-      var _porDiv = Math.floor(_restantes / _divsSinUnits.length) || 1;
-      _divsSinUnits.forEach(function(d) {
+      // 03/12 (A4): antes "|| 1" inventaba 1 u. por división sin unidades y el redondeo perdía unidades.
+      // Ahora se reparte exacto (la última se lleva el resto) y, si no quedan unidades, no se agrega nada.
+      var _baseDiv = Math.floor(_restantes / _divsSinUnits.length);
+      var _restoDiv = _restantes - _baseDiv * _divsSinUnits.length;
+      _divsSinUnits.forEach(function(d, iDiv) {
+        var _porDiv = _baseDiv + (iDiv === _divsSinUnits.length - 1 ? _restoDiv : 0);
+        if (_porDiv <= 0) return;
         var fechaDiv = (d.mes && d.anio) ? (d.anio + '-' + String(d.mes).padStart(2,'0')) : (x.fechaLote || '');
         lineasNuevas.push({
           cod: x.cod, desc: x.desc,
@@ -11466,7 +11452,10 @@ function saveSession() {
       obs:        _val('rem-obs')
     };
     // Merge: form fields take priority over remitoDatos
+    // 03/12 (A4): se parte de TODO remitoDatos (antes se perdían esReposicion, paletOriginalId,
+    // ubicacion, fechaInicioEscaneo, etc. y la REP recuperada pedía lote/fecha y se trababa).
     var mergedDatos = {};
+    try { mergedDatos = JSON.parse(JSON.stringify(remitoDatos || {})); } catch (eM) { mergedDatos = {}; }
     var keys = ['nro','proveedor','fecha','lote','palet','contenedor','operario','obs'];
     keys.forEach(function(k) {
       mergedDatos[k] = formSnap[k] || (remitoDatos[k] && remitoDatos[k] !== '-' && remitoDatos[k] !== '—' ? remitoDatos[k] : '');
