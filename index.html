@@ -5901,8 +5901,10 @@ function mostrarPanelConfirmacionRack(ocObj) {
       fecha:        l.fechaLote || '—',
       lote:         l.lote || '—',
       tipoUbicacion: null,  // se asigna al escanear el rack
+      // 03/12: SIEMPRE en UNIDADES (las unidades por caja varían según el artículo). EAN = 1 u., DUN = unidades de la caja.
       cajasConfirmadas: 0,
-      cajasEsperadas: Math.ceil((l.unidadesControladas || l.cantUnidades || 0) / (parseInt(l.unidadesPorCaja || l.cantCaja || 1, 10) || 1))
+      cajasEsperadas: (l.unidadesControladas || l.cantUnidades || 0),
+      upc: (parseInt(l.unidadesPorCaja || l.cantCaja || 0, 10) || parseInt(artDb.cantCaja, 10) || 1)
     };
   });
 
@@ -5925,7 +5927,7 @@ function mostrarPanelConfirmacionRack(ocObj) {
     var progreso = (_idx + 1) + ' / ' + lineasPendientes.length;
     var faseLabel = _fase === 'rack'
       ? 'Escaneá el código del rack destino'
-      : 'Escaneá las cajas';
+      : 'Escaneá las unidades';
     var colorUbi = linea.tipoUbicacion === 'PICKING' ? '#4CAF7D' : '#5BBFD6';
     var cajasRestantes = linea.cajasEsperadas - linea.cajasConfirmadas;
     var pct = linea.cajasEsperadas > 0 ? Math.round((linea.cajasConfirmadas / linea.cajasEsperadas) * 100) : 0;
@@ -5948,15 +5950,15 @@ function mostrarPanelConfirmacionRack(ocObj) {
           (_fase === 'cajas'
             ? '<div style="background:#0d1117;border-radius:10px;padding:14px;margin-bottom:16px;">' +
                 '<div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:8px;">' +
-                  '<div style="font-size:11px;color:#8b949e;letter-spacing:0.06em;">CAJAS CONFIRMADAS</div>' +
+                  '<div style="font-size:11px;color:#8b949e;letter-spacing:0.06em;">UNIDADES CONFIRMADAS</div>' +
                   '<div style="font-size:26px;font-weight:800;color:#e6edf3;">' + linea.cajasConfirmadas + '<span style="font-size:14px;color:#8b949e;"> / ' + linea.cajasEsperadas + '</span></div>' +
                 '</div>' +
                 '<div style="background:#21262d;border-radius:4px;height:8px;overflow:hidden;">' +
                   '<div style="background:' + colorUbi + ';height:100%;width:' + pct + '%;transition:width 0.3s;border-radius:4px;"></div>' +
                 '</div>' +
                 (cajasRestantes > 0
-                  ? '<div style="font-size:12px;color:#8b949e;margin-top:6px;">' + cajasRestantes + ' caja' + (cajasRestantes > 1 ? 's' : '') + ' restante' + (cajasRestantes > 1 ? 's' : '') + '</div>'
-                  : '<div style="font-size:12px;color:' + colorUbi + ';margin-top:6px;font-weight:600;">✅ Todas las cajas confirmadas</div>') +
+                  ? '<div style="font-size:12px;color:#8b949e;margin-top:6px;">Faltan ' + cajasRestantes + ' unidad' + (cajasRestantes > 1 ? 'es' : '') + ' (EAN = 1 u. · caja = ' + linea.upc + ' u.)</div>'
+                  : '<div style="font-size:12px;color:' + colorUbi + ';margin-top:6px;font-weight:600;">✅ Todas las unidades confirmadas</div>') +
               '</div>'
             : '<div style="font-size:13px;color:#8b949e;margin-bottom:16px;">📦 ' + faseLabel + '</div>') +
           '<input id="picking-beta-scan" type="text" autocomplete="off" placeholder="Esperando escaneo..." ' +
@@ -6039,13 +6041,16 @@ function mostrarPanelConfirmacionRack(ocObj) {
       var _cCaja = codigo.trim();
       var artCaja = (db || []).find(function(a){ return String(a.cbCaja).trim() === _cCaja || String(a.cbSuelto).trim() === _cCaja || String(a.cod).trim() === _cCaja; });
       if (!artCaja || String(artCaja.cod).trim() !== String(linea.cod).trim()) { showToast('⛔ Ese código no es de ' + linea.cod); return; }
-      if (linea.cajasConfirmadas >= linea.cajasEsperadas) { showToast('Ya están todas las cajas. Tocá Confirmar y continuar'); return; }
-      linea.cajasConfirmadas++;
+      if (linea.cajasConfirmadas >= linea.cajasEsperadas) { showToast('Ya están todas las unidades. Tocá Confirmar y continuar'); return; }
+      // 03/12: en UNIDADES, igual que el escaneo de la REP: EAN suelto = 1 u.; caja (DUN) = unidades de la caja
+      var _uScan = (artCaja.cbSuelto && String(artCaja.cbSuelto).trim() === _cCaja) ? 1 : (linea.upc || 1);
+      if (linea.cajasConfirmadas + _uScan > linea.cajasEsperadas) { showToast('⛔ Con esa caja te pasás (faltan ' + (linea.cajasEsperadas - linea.cajasConfirmadas) + ' u.). Escaneá unidades sueltas'); return; }
+      linea.cajasConfirmadas += _uScan;
       if (linea.cajasConfirmadas >= linea.cajasEsperadas) {
-        showToast('✅ ' + linea.cajasEsperadas + ' cajas confirmadas');
+        showToast('✅ ' + linea.cajasEsperadas + ' unidades confirmadas');
         renderModal(); // muestra botón "Confirmar y continuar"
       } else {
-        showToast((linea.cajasEsperadas - linea.cajasConfirmadas) + ' cajas restantes');
+        showToast('+' + _uScan + ' u. · faltan ' + (linea.cajasEsperadas - linea.cajasConfirmadas) + ' u.');
         renderModal();
       }
     }
