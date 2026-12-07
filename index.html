@@ -3850,7 +3850,35 @@ async function pedGuardar() {
 // ── REPORTES DE PEDIDOS: lista, detalle, asignar y ordenar (etapa 8, 12/11) ──
 // Lecturas: 1 al entrar o tocar Actualizar, 1 al abrir un pedido. Escrituras: 1 por Asignar / mover.
 var _pr = { datos: null, filtro: 'todos', abierto: '', detalle: null, busy: false, avisar: false, verAlertas: false };
-var _PR_ASIGNABLE = ['SIN ASIGNAR', 'ASIGNADA', 'DEVUELTA'];
+var _PR_ASIGNABLE = ['SIN ASIGNAR', 'ASIGNADA', 'DEVUELTA', 'ESPERA REPOSICION']; // 07/12: lo que espera reposición se asigna cuando llega
+// 07/12 faltantes: línea con falta que Matías todavía no decidió (igual que pedFaltaSinDecidir_ del GAS)
+function _prFaltaSinDecidir(l) { return l.estado === 'FALTANTE' || (['PARA CONTROL', 'CONTROLADA', 'EMBALADA'].indexOf(l.estado) > -1 && l.sacada < l.pedida); }
+// 07/12 POST decidirFalta (1 escritura por toque) + 1 lectura (alertasSup) para refrescar la lista. El detalle viene en la respuesta.
+async function prDecidirFalta(idl, dec) {
+  var det = _pr.detalle;
+  if (_pr.busy || !det || !det.lineas) return;
+  var l = det.lineas.filter(function(x) { return x.idLinea === idl; })[0];
+  if (!l) return;
+  var faltan = l.pedida - l.sacada;
+  var q = dec === 'MANDAR'
+    ? '¿Mandar el pedido SIN las ' + faltan + ' u. que faltan de ' + l.cod + '?\n\nEsa parte queda cerrada como faltante (va a PEDIDOS CIERRE con el motivo).'
+    : '¿Esperar reposición de las ' + faltan + ' u. de ' + l.cod + '?\n\nEl pedido no se completa hasta que las asignes (cuando haya) o elijas "Mandar sin eso".' + (l.sacada > 0 ? ' Lo ya sacado (' + l.sacada + ') sigue su camino.' : '');
+  if (!confirm(q)) return;
+  _pr.busy = true;
+  showToast('Guardando…');
+  try {
+    var r = await _prPost({ accion: 'decidirFalta', idPedido: det.id, idLinea: idl, decision: dec, usuario: (CURRENT_USER && CURRENT_USER.name) || '' });
+    showToast(r.ya ? 'Ya estaba guardado' : (r.estadoPedido === 'COMPLETO' ? '✅ Pedido COMPLETO' : '✅ Guardado'));
+    var id = det.id;
+    _pr.busy = false;
+    await prCargar();
+    if (r.detalle) { _pr.abierto = id; _pr.detalle = r.detalle; prRender(); }
+  } catch (e) {
+    _prMsg('No se guardó la decisión: ' + e.message, true);
+  } finally {
+    _pr.busy = false;
+  }
+}
 // 16/11: también las ya sacadas (PARA CONTROL / CONTROLADA) que quedaron sin operario al devolver el pedido
 function _prAsignable(l) { return _PR_ASIGNABLE.indexOf(l.estado) > -1 || (!l.operario && (l.estado === 'PARA CONTROL' || l.estado === 'CONTROLADA')); }
 async function _prGet(q) {
@@ -3958,7 +3986,9 @@ function _prRenderAlertas() {
   var html = !a ? '' :
     sec('⏳ ESPERANDO CONTROL DE FECHAS', '#A855F7', a.esperando, function(x) { return ped(x) + ' — <b>' + escHtml(x.operario) + '</b> espera hace <b>' + x.minutos + ' min</b> (' + x.lineas + ' art.)'; }) +
     sec('↩ DEVUELTOS (reasignar)', '#EF4444', a.devueltos, function(x) { return ped(x) + ' — devuelto por ' + escHtml(x.operario || '?') + ': <i>' + escHtml(x.motivo) + '</i> (' + x.lineas + ' art.)'; }) +
-    sec('⚠ FALTANTES', '#F59E0B', a.faltantes, function(x) { return ped(x) + ' — <span class="mono">' + escHtml(x.cod) + '</span>: <i>' + escHtml(x.motivo) + '</i>' + (x.operario ? ' (' + escHtml(x.operario) + ')' : ''); }) +
+    // 07/12: x.falta / x.decidir los manda el GAS nuevo (faltas sin decidir y las que esperan reposición)
+    sec('⚠ FALTANTES', '#F59E0B', a.faltantes, function(x) { return ped(x) + ' — <span class="mono">' + escHtml(x.cod) + '</span>' + (x.falta ? ' faltan <b>' + x.falta + '</b> u.' : '') + ': <i>' + escHtml(String(x.motivo || '').replace(/^FALTA \d+:\s*/, '')) + '</i>' + (x.operario ? ' (' + escHtml(x.operario) + ')' : '') +
+      (x.decidir === false ? ' <b style="color:#3B82F6;">⏳ espera reposición</b>' : x.decidir ? ' <b style="color:#F59E0B;">→ decidir</b>' : ''); }) +
     sec('🆕 SIN ASIGNAR', '#3B82F6', a.sinAsignar, function(x) { return ped(x) + ' — ' + x.lineas + ' art. sin asignar'; }) +
     sec('✅ COMPLETOS HOY', '#10B981', a.completosHoy, function(x) { return ped(x); });
   var n = !a ? 0 : ['esperando', 'devueltos', 'faltantes', 'sinAsignar'].reduce(function(s, k) { return s + ((a[k] || []).length); }, 0);
@@ -3977,8 +4007,11 @@ function _prEtiquetas(id) {
   var h = '';
   (a.esperando || []).forEach(function(x) { if (x.idPedido === id) h += tag('⏳ ' + escHtml(x.operario) + ' espera ' + x.minutos + ' min', '#A855F7'); });
   if ((a.devueltos || []).some(function(x) { return x.idPedido === id; })) h += tag('↩ DEVUELTO', '#EF4444');
-  var f = (a.faltantes || []).filter(function(x) { return x.idPedido === id; }).length;
-  if (f) h += tag('⚠ ' + f + ' faltante(s)', '#F59E0B');
+  // 07/12: faltas para decidir y las que esperan reposición, por separado
+  var fs = (a.faltantes || []).filter(function(x) { return x.idPedido === id; });
+  var fd = fs.filter(function(x) { return x.decidir !== false; }).length, fe = fs.length - fd;
+  if (fd) h += tag('⚠ ' + fd + ' falta(s) para decidir', '#F59E0B');
+  if (fe) h += tag('⏳ ' + fe + ' espera reposición', '#3B82F6');
   return h;
 }
 function prIrA(id) {
@@ -4030,6 +4063,24 @@ function prRender() {
   _prRenderColas();
   _prRenderAlertas();
 }
+// 07/12 faltantes en el detalle del pedido: qué falta, por qué, y los botones de Matías
+function _prFaltaHtml(l, completo) {
+  var idE = escHtml(l.idLinea).replace(/'/g, '&#39;');
+  var btn = function(dec, txt, col) { return completo ? '' : '<button class="btn btn-sm" style="margin:4px 4px 0 0; border-color:' + col + '; color:' + col + ';" onclick="prDecidirFalta(\'' + idE + '\',\'' + dec + '\')">' + txt + '</button>'; };
+  var causa = String(l.motivo || '').replace(/^FALTA \d+:\s*/, '');
+  if (_prFaltaSinDecidir(l)) {
+    return '<div style="margin-top:4px; padding:6px 8px; border-radius:6px; background:#F59E0B22; color:#F59E0B; font-weight:700;">⚠ FALTAN ' + (l.pedida - l.sacada) + ' u.' + (causa ? ': ' + escHtml(causa) : '') +
+      '<div style="font-weight:400; color:var(--c-text2);">¿Qué hacemos?</div>' +
+      btn('MANDAR', '📦 Mandar sin eso', '#10B981') + btn('ESPERAR', '⏳ Esperar reposición', '#3B82F6') + '</div>';
+  }
+  if (l.estado === 'ESPERA REPOSICION') {
+    return '<div style="margin-top:4px; padding:6px 8px; border-radius:6px; background:#3B82F622; color:#3B82F6; font-weight:700;">⏳ Espera reposición: ' + l.pedida + ' u.' + (causa ? ' (' + escHtml(causa) + ')' : '') +
+      '<div style="font-weight:400; color:var(--c-text2);">Cuando haya, marcala y asignala a un operario. O:</div>' + btn('MANDAR', '📦 Mandar sin eso', '#10B981') + '</div>';
+  }
+  if (l.estado === 'FALTA ACEPTADA') return '<div style="color:#8b949e; font-weight:700;">✗ No va: ' + (l.pedida - l.sacada) + ' u.' + (causa ? ' (' + escHtml(causa) + ')' : '') + '</div>';
+  if (/^FALTA \d+ → /.test(l.motivo || '')) return '<div style="font-size:11px; color:var(--c-text3);">' + escHtml(l.motivo) + '</div>';
+  return '';
+}
 function _prDetalleHtml(det) {
   if (!det) return '<div style="color:var(--c-text3); font-size:13px;">Cargando artículos…</div>';
   if (det.error) return '<div style="color:#EF4444; font-size:13px;">No se pudo leer el pedido: ' + escHtml(det.error) + '</div>';
@@ -4047,7 +4098,8 @@ function _prDetalleHtml(det) {
         // 25/11: EMBALADA también es "terminado" (antes caía en "a la mitad")
         (l.estado === 'EMBALADA' ? '<div style="color:#10B981; font-weight:700;">📦 embalado ' + l.sacada + '/' + l.pedida + '</div>' :
         (l.estado === 'PARA CONTROL' || l.estado === 'CONTROLADA') ? '<div style="color:#10B981; font-weight:700;">✓ sacado ' + l.sacada + '/' + l.pedida + '</div>' :
-          (l.sacada > 0 ? '<div style="color:#F59E0B; font-weight:700;">a la mitad: ' + l.sacada + '/' + l.pedida + '</div>' : '')) + '</td>' +
+          (l.sacada > 0 ? '<div style="color:#F59E0B; font-weight:700;">a la mitad: ' + l.sacada + '/' + l.pedida + '</div>' : '')) +
+        _prFaltaHtml(l, det.estado === 'COMPLETO') + '</td>' +
       '<td style="font-size:12px;">' + escHtml(l.operario || '—') + '</td></tr>';
   }).join('');
   return '<div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-bottom:10px;">' + sel +
@@ -4263,6 +4315,73 @@ function _pcFechaNorm(v) {
   if (!(mm >= 1 && mm <= 12) || y < 2000 || y > 2099) return '';
   return ('0' + mm).slice(-2) + '/' + y;
 }
+// 07/12 (Pedro): aviso de vencimiento contando desde HOY: <12 meses VENCIDO, 12 a <15 FECHA CORTA, 15+ OK. Solo avisa, no frena.
+function _pcVenc(f) {
+  var n = _pcFechaNorm(f);
+  if (!n) return '';
+  var h = new Date(), meses = (parseInt(n.slice(3), 10) * 12 + parseInt(n.slice(0, 2), 10)) - (h.getFullYear() * 12 + h.getMonth() + 1);
+  return meses < 12 ? 'VENCIDO' : (meses < 15 ? 'CORTA' : '');
+}
+function _pcVencHtml(f) {
+  var v = _pcVenc(f), st = 'font-size:11px; font-weight:800; padding:3px 8px; border-radius:6px; white-space:nowrap;';
+  if (v === 'VENCIDO') return '<span style="' + st + ' background:#EF4444; color:#fff;">⛔ VENCIDO ' + escHtml(_pcFechaNorm(f)) + ' (menos de 12 meses)</span>';
+  if (v === 'CORTA') return '<span style="' + st + ' background:#F59E0B; color:#1a1325;">⚠ FECHA CORTA ' + escHtml(_pcFechaNorm(f)) + ' (12 a 15 meses)</span>';
+  return '';
+}
+// Cartel en vivo mientras escribe la fecha (solo con año de 4 cifras, para no avisar "02/20" a medio escribir)
+function _pcVencVivo(el) {
+  var b = document.getElementById(el.getAttribute('data-vc'));
+  var v = String(el.value || '').trim();
+  if (b && (/\d{4}$/.test(v) || /^\d{4}-\d{1,2}$/.test(v) || !v)) b.innerHTML = _pcVencHtml(v);
+}
+// 07/12: al salir de un campo (lote/fecha/cant/desplegable) NO se rehace el panel si las filas siguen siendo las mismas:
+// se actualizan valores, colores y carteles en el lugar. Antes se rehacía todo y el 1er toque en la FECHA se perdía.
+// Si cambian las filas (aparece/desaparece una), se redibuja después del toque y se devuelve el foco al mismo campo.
+function _pcRefrescar() {
+  var c = document.getElementById('pc-cont');
+  if (!c || !_pc.parte) { _pcRender(); return; }
+  var tmp = document.createElement('div');
+  tmp.innerHTML = _pcParteHtml(_pc.parte);
+  var q = 'input,select,button,[data-pcv]';
+  var va = c.querySelectorAll(q), nu = tmp.querySelectorAll(q);
+  var firma = function(e) { return e.tagName + '|' + e.className + '|' + (e.getAttribute('data-k') || '') + '|' + (e.getAttribute('data-i') || '') + '|' + (e.getAttribute('data-l') || '') + '|' + (e.id || ''); };
+  var igual = va.length === nu.length;
+  for (var i = 0; igual && i < va.length; i++) if (firma(va[i]) !== firma(nu[i])) igual = false;
+  if (!igual) { _pcRedibujarLuego(); return; }
+  for (var j = 0; j < va.length; j++) {
+    var v = va[j], n = nu[j];
+    if (n.hasAttribute('data-pcv')) { if (v.innerHTML !== n.innerHTML) v.innerHTML = n.innerHTML; v.setAttribute('style', n.getAttribute('style') || ''); continue; }
+    if (v.tagName === 'BUTTON') continue;
+    v.setAttribute('style', n.getAttribute('style') || '');
+    if (v.tagName === 'SELECT') {
+      var val = n.value;
+      if (v.innerHTML !== n.innerHTML) v.innerHTML = n.innerHTML;
+      if (v.value !== val) v.value = val;
+    } else {
+      var nv = n.getAttribute('value') || '';
+      if (v.value !== nv) v.value = nv;
+    }
+  }
+}
+function _pcRedibujarLuego() {
+  setTimeout(function() {
+    if (!_pc.parte) return;
+    var c = document.getElementById('pc-cont'), ae = document.activeElement, f = null;
+    if (c && ae && ae !== c && c.contains(ae) && (ae.tagName === 'INPUT' || ae.tagName === 'SELECT')) {
+      f = { cls: ae.className, k: ae.getAttribute('data-k'), i: ae.getAttribute('data-i'), l: ae.getAttribute('data-l'), val: ae.value };
+      try { f.s = ae.selectionStart; f.e = ae.selectionEnd; } catch (e) {}
+    }
+    _pcRender();
+    if (!f) return;
+    var x = [].filter.call(c.querySelectorAll('input,select'), function(e) {
+      return e.className === f.cls && e.getAttribute('data-k') === f.k && e.getAttribute('data-i') === f.i && e.getAttribute('data-l') === f.l;
+    })[0];
+    if (!x) return;
+    if (x.tagName === 'INPUT' && f.val && !x.value) x.value = f.val;
+    x.focus();
+    try { if (f.s != null) x.setSelectionRange(f.s, f.e); } catch (e) {}
+  }, 0);
+}
 function _pcFilasDM(a, b, s) {
   var k = a + '-' + b;
   if (!_pc.filas[k]) {
@@ -4295,7 +4414,7 @@ function pcFilaDM(a, b, i, campo, v) {
     r.cant = v;
   }
   _pcNormalizarDM(k, s);
-  _pcRender();
+  _pcRefrescar();
 }
 // Filas lote+cantidad de un sacado (a = línea, b = sacado). Arranca con 1 fila; con un solo lote, ya elegido.
 function _pcFilas(a, b, s) {
@@ -4335,7 +4454,7 @@ function pcFila(a, b, i, campo, v) {
     r.cant = v;
   }
   _pcNormalizar(k, s);
-  _pcRender();
+  _pcRefrescar();
 }
 function pcRechazar(a) {
   var l = _pc.parte && _pc.parte.lineas[a];
@@ -4347,7 +4466,12 @@ function pcRechazar(a) {
 function _pcParteHtml(p) {
   var aCtrl = p.lineas.filter(function(l) { return l.estado === 'PARA CONTROL'; });
   var unid = aCtrl.reduce(function(s, l) { return s + (l.sacada || 0); }, 0);
-  var falt = p.lineas.filter(function(l) { return l.estado === 'FALTANTE'; }).length;
+  // 07/12: Faltantes = artículos con falta, enteros (FALTANTE) + parciales (sacada < pedida), y las unidades que faltan
+  // 07/12 (unido con faltas-cierre): misma regla que Reportes/GAS = faltas SIN DECIDIR (FALTANTE, o PARA CONTROL / CONTROLADA /
+  // EMBALADA con sacada < pedida). Las ya decididas (FALTA ACEPTADA, ESPERA REPOSICION, líneas -F) no cuentan.
+  var conFalta = p.lineas.filter(function(l) { return _prFaltaSinDecidir({ estado: l.estado, sacada: l.sacada || 0, pedida: l.pedida }); });
+  var faltU = conFalta.reduce(function(t, l) { return t + Math.max(0, l.pedida - (l.sacada || 0)); }, 0);
+  var falt = conFalta.length + (faltU ? '<div style="font-size:12px; font-weight:600;">' + faltU + ' u. faltan</div>' : '');
   var met = function(lbl, v, cls) { return '<div class="metric-card' + (cls ? ' ' + cls : '') + '"><div class="metric-label">' + lbl + '</div><div class="metric-val">' + v + '</div></div>'; };
   var html = '<div class="card" style="margin-bottom:12px; padding:12px 16px; border-left:4px solid #C084FC; display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">' +
       '<div><span style="font-weight:800; font-size:18px; color:#C084FC;">N° ' + escHtml(p.nro) + '</span> <span style="font-weight:600;">' + escHtml(p.cliente) + '</span>' +
@@ -4380,15 +4504,15 @@ function _pcParteHtml(p) {
           html += '<datalist id="' + dl + '">' + s.lotes.map(function(L) { return '<option value="' + escHtml(L.lote) + '">vence ' + escHtml(L.fecha || '—') + '</option>'; }).join('') + '</datalist>';
           filasM.forEach(function(f, i) {
             asigM += parseInt(f.cant, 10) || 0;
-            var at = ' data-k="' + a + '-' + b + '" data-i="' + i + '"';
+            var at = ' data-k="' + a + '-' + b + '" data-i="' + i + '"', vc = 'pc-vc-' + a + '-' + b + '-' + i;
             html += '<div style="display:flex; align-items:center; gap:8px; margin-top:6px; font-size:13px; flex-wrap:wrap;">' +
               '<input type="text" class="pc-ml"' + at + ' list="' + dl + '" value="' + escHtml(f.lote) + '" placeholder="Lote (si no tiene, dejar vacío)" onchange="pcFilaDM(' + a + ',' + b + ',' + i + ',\'l\',this.value)" style="flex:1; min-width:150px; padding:7px;">' +
-              '<input type="text" class="pc-mf"' + at + ' value="' + escHtml(f.fecha) + '" placeholder="Vence MM/AAAA *" inputmode="numeric" onchange="pcFilaDM(' + a + ',' + b + ',' + i + ',\'f\',this.value)" style="width:130px; text-align:center; padding:7px;' + (f.cant && !_pcFechaNorm(f.fecha) ? ' border-color:#EF4444;' : '') + '">' +
+              '<input type="text" class="pc-mf"' + at + ' data-vc="' + vc + '" value="' + escHtml(f.fecha) + '" placeholder="Vence MM/AAAA *" inputmode="numeric" oninput="_pcVencVivo(this)" onchange="pcFilaDM(' + a + ',' + b + ',' + i + ',\'f\',this.value)" style="width:130px; text-align:center; padding:7px;' + (f.cant && !_pcFechaNorm(f.fecha) ? ' border-color:#EF4444;' : '') + '">' +
               '<input type="number" min="0" class="pc-mq"' + at + ' value="' + escHtml(f.cant) + '" placeholder="cant." onchange="pcFilaDM(' + a + ',' + b + ',' + i + ',\'c\',this.value)" style="width:80px; text-align:center; padding:7px;">' +
-              '<span style="color:var(--c-text3);">u.</span></div>';
+              '<span style="color:var(--c-text3);">u.</span><span data-pcv="1" id="' + vc + '">' + _pcVencHtml(f.fecha) + '</span></div>';
           });
           var fcM = asigM === s.cant ? '#10B981' : (asigM > s.cant ? '#EF4444' : '#F59E0B');
-          html += '<div style="font-size:12px; font-weight:700; margin-top:6px; color:' + fcM + ';">' +
+          html += '<div data-pcv="1" style="font-size:12px; font-weight:700; margin-top:6px; color:' + fcM + ';">' +
             (asigM === s.cant ? '✓ ' + asigM + ' de ' + s.cant + ' con fecha' : (asigM > s.cant ? '⛔ ' + asigM + ' de ' + s.cant + ': sobran ' + (asigM - s.cant) : 'Faltan ' + (s.cant - asigM) + ' de ' + s.cant + ' por asignar')) + '</div>';
         } else if (!s.lotes.length) {
           html += '<div style="font-size:13px; color:#EF4444;">⛔ En esta ubicación no figura ningún lote con saldo. Marcá "Fecha no sirve" o pedí un ajuste.</div>';
@@ -4399,17 +4523,19 @@ function _pcParteHtml(p) {
             var usados = filas.filter(function(g, j) { return j !== i && g.lote; }).map(function(g) { return g.lote; });
             var opts = '<option value="">— elegí el lote —</option>' + s.lotes.map(function(L) {
               var usado = usados.indexOf(L.lote) >= 0;
+              var vL = _pcVenc(L.fecha);
               return '<option value="' + escHtml(L.lote) + '"' + (f.lote === L.lote ? ' selected' : '') + (usado ? ' disabled' : '') + '>' +
-                escHtml(L.lote) + ' · vence ' + escHtml(L.fecha || '—') + '</option>';
+                escHtml(L.lote) + ' · vence ' + escHtml(L.fecha || '—') + (vL === 'VENCIDO' ? ' ⛔ VENCIDO' : (vL === 'CORTA' ? ' ⚠ FECHA CORTA' : '')) + '</option>';
             }).join('');
+            var Lsel = f.lote ? s.lotes.filter(function(x) { return x.lote === f.lote; })[0] : null;
             if (f.lote) asig += parseInt(f.cant, 10) || 0;
             html += '<div style="display:flex; align-items:center; gap:8px; margin-top:6px; font-size:13px; flex-wrap:wrap;">' +
               '<select class="pc-sl" data-k="' + a + '-' + b + '" data-i="' + i + '" onchange="pcFila(' + a + ',' + b + ',' + i + ',\'l\',this.value)" style="flex:1; min-width:200px; padding:7px;">' + opts + '</select>' +
               '<input type="number" min="0" class="pc-sq" data-k="' + a + '-' + b + '" data-i="' + i + '" value="' + escHtml(f.cant) + '" placeholder="cant." onchange="pcFila(' + a + ',' + b + ',' + i + ',\'c\',this.value)" style="width:80px; text-align:center; padding:7px;">' +
-              '<span style="color:var(--c-text3);">u.</span></div>';
+              '<span style="color:var(--c-text3);">u.</span><span data-pcv="1" id="pc-vc-' + a + '-' + b + '-' + i + '">' + (Lsel ? _pcVencHtml(Lsel.fecha) : '') + '</span></div>';
           });
           var fc = asig === s.cant ? '#10B981' : (asig > s.cant ? '#EF4444' : '#F59E0B');
-          html += '<div style="font-size:12px; font-weight:700; margin-top:6px; color:' + fc + ';">' +
+          html += '<div data-pcv="1" style="font-size:12px; font-weight:700; margin-top:6px; color:' + fc + ';">' +
             (asig === s.cant ? '✓ ' + asig + ' de ' + s.cant + ' con lote' : (asig > s.cant ? '⛔ ' + asig + ' de ' + s.cant + ': sobran ' + (asig - s.cant) : 'Faltan ' + (s.cant - asig) + ' de ' + s.cant + ' por asignar')) + '</div>';
         }
         html += '</div>';
@@ -4426,14 +4552,15 @@ function _pcParteHtml(p) {
           '<div style="font-size:12px; font-weight:700; color:#3B82F6; margin-bottom:6px;">✎ Lo que se manda (re-etiquetado). En la planilla queda también el lote/fecha original.</div>' +
           '<div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; font-size:13px;">' +
             '<input type="text" class="pc-el"' + dE + ' value="' + escHtml(E.lote) + '" placeholder="Lote nuevo (vacío = queda el original)" style="flex:1; min-width:170px; padding:7px;">' +
-            '<input type="text" class="pc-ef"' + dE + ' value="' + escHtml(E.fecha) + '" placeholder="Vence MM/AAAA *" inputmode="numeric" style="width:130px; text-align:center; padding:7px;' + (E.fecha && !_pcFechaNorm(E.fecha) ? ' border-color:#EF4444;' : '') + '">' +
+            '<input type="text" class="pc-ef"' + dE + ' data-vc="pc-vce-' + a + '" value="' + escHtml(E.fecha) + '" placeholder="Vence MM/AAAA *" inputmode="numeric" oninput="_pcVencVivo(this)" style="width:130px; text-align:center; padding:7px;' + (E.fecha && !_pcFechaNorm(E.fecha) ? ' border-color:#EF4444;' : '') + '">' +
+            '<span data-pcv="1" id="pc-vce-' + a + '">' + _pcVencHtml(E.fecha) + '</span>' +
             '<select class="pc-eq"' + dE + ' style="min-width:150px; padding:7px;"><option value="">— ¿quién re-etiquetó? —</option>' +
               (_pc.parte.editores || []).map(function(n) { return '<option value="' + escHtml(n) + '"' + (E.quien === n ? ' selected' : '') + '>' + escHtml(n) + '</option>'; }).join('') +
             '</select></div></div>';
       }
     } else if (l.estado === 'CONTROLADA') {
       html += '<div style="font-size:12px; color:#10B981; margin-top:6px;">✓ ' + l.sacado.filter(function(s) { return s.estado === 'CONTROLADO'; }).map(function(s) {
-        return s.cant + ' del lote ' + escHtml(s.lote) + ' (' + escHtml(s.fecha) + ') en ' + escHtml(s.ubicacion);
+        return s.cant + ' del lote ' + escHtml(s.lote) + ' (' + escHtml(s.fecha) + ') en ' + escHtml(s.ubicacion) + (_pcVenc(s.fecha) ? ' ' + _pcVencHtml(s.fecha) : '');
       }).join(' · ') + '</div>';
     }
     html += '</div>';
@@ -4540,12 +4667,17 @@ function _mpVisto() { try { return JSON.parse(localStorage.getItem(_mpVistoKey()
 async function mpCargar() {
   if (!CURRENT_USER) return;
   _mpMsg('Buscando tus pedidos…');
+  // 07/12: mientras carga, la lista vieja queda apagada y sin botones que se puedan tocar (no en el armado de cajas)
+  var elL = document.getElementById('mp-lista'), tapar = elL && !_mc.datos;
+  if (tapar) { elL.style.opacity = '0.3'; elL.style.pointerEvents = 'none'; }
   try {
     _mp.datos = await _prGet('accion=misPedidos&usuario=' + encodeURIComponent(CURRENT_USER.name || ''));
     _mpMsg('');
   } catch (e) {
     _mpMsg('No se pudieron leer tus pedidos: ' + e.message, true);
     return;
+  } finally {
+    if (tapar) { elL.style.opacity = ''; elL.style.pointerEvents = ''; }
   }
   var visto = _mpVisto(), nuevos = 0, guardar = {};
   (_mp.datos.partes || []).forEach(function(p) {
@@ -4882,7 +5014,8 @@ function _mcHtml() {
 // ── ESCANEO DE PEDIDOS: sacar (etapa 10, 12/11) ──
 // 1 lectura al abrir (pedidoSacar). Escanear = 0 ejecuciones (todo local, guardado en BETA_ped_<usuario>). "Terminé" = 1 POST.
 var _pe = { datos: null, loc: null, busy: false, idForzado: '', faltaAbierta: '' };
-var _PE_MOTIVOS = ['No hay en picking ni reserva', 'Lo que hay está vencido', 'Otro'];
+// 07/12 (Pedro 17/11): solo 2 causas fijas, sin texto libre. "Falta reponer" avisa a la oficina; "Error de stock" deja la ubicación en DIFERENCIA.
+var _PE_MOTIVOS = ['Falta reponer', 'Error de stock'];
 function _peKey() { return 'BETA_ped_' + ((CURRENT_USER && CURRENT_USER.name) || ''); }
 function _peLocal() { try { return JSON.parse(localStorage.getItem(_peKey()) || 'null'); } catch (e) { return null; } }
 function _peGuardar() { try { localStorage.setItem(_peKey(), JSON.stringify(_pe.loc)); } catch (e) {} }
@@ -4926,18 +5059,26 @@ async function peAbrir(recargar) {
     id = _mpActiva();
   }
   if (!id) { _pe.datos = null; _peVer(false); _peMsg(''); document.getElementById('pe-sub').textContent = 'Sacar artículos y armar cajas'; return; }
+  // 07/12: si se abre OTRO pedido, no dejar a la vista el título ni la pantalla del anterior mientras carga
+  if (!_pe.datos || _pe.datos.idPedido !== id) {
+    document.getElementById('pe-sub').textContent = 'Cargando el pedido…';
+    document.getElementById('pe-trabajo').style.display = 'none';
+    document.getElementById('pe-vacio').style.display = 'none';
+  }
   _peMsg('Cargando el pedido…');
   try {
     _pe.datos = await _prGet('accion=pedidoSacar&id=' + encodeURIComponent(id) + '&usuario=' + encodeURIComponent(CURRENT_USER.name || ''));
     _peMsg('');
   } catch (e) {
     _pe.datos = null; _peVer(false);
+    document.getElementById('pe-sub').textContent = 'Sacar artículos y armar cajas';
     _peMsg('No se pudo abrir el pedido: ' + e.message, true);
     return;
   }
   var d = _pe.datos;
   if (d.lineas.length && d.lineas.every(function(l) { return l.estado === 'ASIGNADA'; })) {
     _pe.datos = null; _peVer(false);
+    document.getElementById('pe-sub').textContent = 'Sacar artículos y armar cajas';
     _peMsg('Primero tocá "Empezar" en Mis pedidos (N° ' + d.nro + ').');
     return;
   }
@@ -5213,7 +5354,11 @@ function peRender() {
   var caja = function(inner, borde) { return '<div style="background:var(--c-surface2); border-radius:10px; padding:14px; margin-bottom:12px;' + (borde ? ' border-left:3px solid ' + borde + ';' : '') + '">' + inner + '</div>'; };
   if (!p) {
     if (!pend.length) {
-      tarjeta = caja('<div style="font-size:16px; font-weight:800; color:#10B981;">✅ Sacaste todo el pedido</div><div style="font-size:13px; color:var(--c-text3); margin-top:4px;">Revisá el resumen y tocá "Terminé de sacar".</div>', '#10B981');
+      // 07/12: si alguna línea quedó con falta, no decir "Sacaste todo"
+      var nFaltaT = d.lineas.filter(function(x) { return _peFalta(x) > 0; }).length;
+      tarjeta = nFaltaT
+        ? caja('<div style="font-size:16px; font-weight:800; color:#F59E0B;">⚠ Terminaste: ' + nFaltaT + ' artículo(s) con falta</div><div style="font-size:13px; color:var(--c-text3); margin-top:4px;">Revisá el resumen y tocá "Terminé de sacar".</div>', '#F59E0B')
+        : caja('<div style="font-size:16px; font-weight:800; color:#10B981;">✅ Sacaste todo el pedido</div><div style="font-size:13px; color:var(--c-text3); margin-top:4px;">Revisá el resumen y tocá "Terminé de sacar".</div>', '#10B981');
     } else {
       tarjeta = caja('<div style="font-size:16px; font-weight:800;">📦 Escaneá cualquier ubicación del pedido</div>' +
         '<div style="font-size:13px; color:var(--c-text3); margin-top:4px;">Abajo tenés dónde ir para cada artículo (marcado en color). Los artículos, en el orden que quieras; de cada uno, primero el picking.</div>', '#C084FC');
@@ -5263,10 +5408,11 @@ function peRender() {
   }
   if (_pe.faltaAbierta) {
     var lf = _peLinea(_pe.faltaAbierta);
-    if (lf) acciones += '<div style="margin-top:8px; font-size:13px; font-weight:700;">Falta de ' + escHtml(lf.cod) + ':</div><div style="margin-top:4px; display:flex; gap:6px; flex-wrap:wrap; align-items:center;">' +
-      '<select id="pe-falta-mot" onchange="document.getElementById(\'pe-falta-otro\').style.display = this.value === \'Otro\' ? \'\' : \'none\'" style="padding:6px 8px; border-radius:6px; background:var(--c-surface); color:var(--c-text); border:1px solid var(--c-border);">' +
+    if (lf) acciones += '<div style="margin-top:8px; font-size:13px; font-weight:700;">Falta de ' + escHtml(lf.cod) + ':</div>' +
+      '<div style="font-size:12px; color:var(--c-text3); margin-top:2px;"><b>Falta reponer</b>: no hay en ningún lado (avisa a la oficina) · <b>Error de stock</b>: el sistema dice que hay y no está (se recuenta la ubicación). Matías decide si se manda sin eso.</div>' +
+      '<div style="margin-top:4px; display:flex; gap:6px; flex-wrap:wrap; align-items:center;">' +
+      '<select id="pe-falta-mot" style="padding:6px 8px; border-radius:6px; background:var(--c-surface); color:var(--c-text); border:1px solid var(--c-border);">' +
       '<option value="">— ¿Por qué falta? —</option>' + _PE_MOTIVOS.map(function(m) { return '<option>' + m + '</option>'; }).join('') + '</select>' +
-      '<input id="pe-falta-otro" placeholder="Escribí el motivo" style="display:none; padding:6px 8px; border-radius:6px; background:var(--c-surface); color:var(--c-text); border:1px solid var(--c-border);">' +
       '<button class="btn btn-sm btn-primary" onclick="peFaltaOk(\'' + escHtml(lf.idLinea) + '\')">Confirmar falta</button>' +
       '<button class="btn btn-sm" onclick="_pe.faltaAbierta=\'\'; peRender();">Cancelar</button></div>';
   }
@@ -5299,8 +5445,7 @@ function peRender() {
 }
 function peFaltaOk(idl) {
   var m = _val('pe-falta-mot');
-  if (m === 'Otro') m = (_val('pe-falta-otro') || '').trim();
-  if (!m) { showToast('⚠ Elegí o escribí el motivo'); return; }
+  if (_PE_MOTIVOS.indexOf(m) === -1) { showToast('⚠ Elegí: Falta reponer o Error de stock'); return; }
   _pe.loc.faltas[idl] = m;
   if (_pe.loc.paso && _pe.loc.paso.idLinea !== idl) { _pe.faltaAbierta = ''; _peGuardar(); }
   else _peAvanzar();
