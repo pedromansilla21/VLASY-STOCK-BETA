@@ -4285,10 +4285,10 @@ function _pcLeerInputs() {
   document.querySelectorAll('.pc-sl').forEach(function(el) { var r = (_pc.filas[el.dataset.k] || [])[el.dataset.i]; if (r) r.lote = el.value; });
   document.querySelectorAll('.pc-sq').forEach(function(el) { var r = (_pc.filas[el.dataset.k] || [])[el.dataset.i]; if (r) r.cant = el.value; });
   document.querySelectorAll('.pc-mot').forEach(function(el) { _pc.mot[el.dataset.l] = el.value; });
-  document.querySelectorAll('.pc-ml').forEach(function(el) { var r = (_pc.filas[el.dataset.k] || [])[el.dataset.i]; if (r) r.lote = el.value.trim().toUpperCase(); });
+  document.querySelectorAll('.pc-ml').forEach(function(el) { var r = (_pc.filas[el.dataset.k] || [])[el.dataset.i]; if (r) r.lote = el.value.trim(); });
   document.querySelectorAll('.pc-mf').forEach(function(el) { var r = (_pc.filas[el.dataset.k] || [])[el.dataset.i]; if (r) r.fecha = el.value.trim(); });
   document.querySelectorAll('.pc-mq').forEach(function(el) { var r = (_pc.filas[el.dataset.k] || [])[el.dataset.i]; if (r) r.cant = el.value; });
-  document.querySelectorAll('.pc-el').forEach(function(el) { var e = (_pc.ed || {})[el.dataset.l]; if (e) e.lote = el.value.trim().toUpperCase(); });
+  document.querySelectorAll('.pc-el').forEach(function(el) { var e = (_pc.ed || {})[el.dataset.l]; if (e) e.lote = el.value.trim(); });
   document.querySelectorAll('.pc-ef').forEach(function(el) { var e = (_pc.ed || {})[el.dataset.l]; if (e) e.fecha = el.value.trim(); });
   document.querySelectorAll('.pc-eq').forEach(function(el) { var e = (_pc.ed || {})[el.dataset.l]; if (e) e.quien = el.value; });
 }
@@ -4382,6 +4382,17 @@ function _pcRedibujarLuego() {
     try { if (f.s != null) x.setSelectionRange(f.s, f.e); } catch (e) {}
   }, 0);
 }
+// 14/12 (43, Pedro): el lote se escribe IGUAL que en el sistema ("AC65" ≠ "Ac65", "0123" ≠ "123").
+// Devuelve cómo está escrito en el sistema si lo tipeado coincide solo "parecido"; si es exacto o es un lote nuevo, devuelve ''.
+function _loteMalEscrito(escrito, lotes) {
+  var e = String(escrito == null ? '' : escrito).trim();
+  if (!e) return '';
+  var n = function(v) { var s = String(v == null ? '' : v).trim(); return /^\d+$/.test(s) ? String(parseInt(s, 10)) : s.toUpperCase(); };
+  var ls = (lotes || []).map(function(x) { return String(x.lote == null ? '' : x.lote).trim(); });
+  if (ls.indexOf(e) >= 0) return '';
+  for (var i = 0; i < ls.length; i++) if (ls[i] && n(ls[i]) === n(e)) return ls[i];
+  return '';
+}
 function _pcFilasDM(a, b, s) {
   var k = a + '-' + b;
   if (!_pc.filas[k]) {
@@ -4405,8 +4416,8 @@ function pcFilaDM(a, b, i, campo, v) {
   var k = a + '-' + b, r = (_pc.filas[k] || [])[i];
   if (!r) return;
   if (campo === 'l') {
-    r.lote = String(v || '').trim().toUpperCase();
-    var L = s.lotes.filter(function(x) { return String(x.lote).toUpperCase() === r.lote; })[0];
+    r.lote = String(v || '').trim();
+    var L = s.lotes.filter(function(x) { return String(x.lote).trim() === r.lote; })[0];
     if (L && !r.fecha) r.fecha = L.fecha || '';
   } else if (campo === 'f') {
     r.fecha = _pcFechaNorm(v) || String(v || '').trim();
@@ -4602,7 +4613,9 @@ async function pcConfirmar() {
           var fM = _pcFechaNorm(filas[cM].fecha);
           if (!fM) { _pcMsg('⚠ ' + l.cod + ' (' + s.ubicacion + ', de más): poné la fecha de vencimiento (MM/AAAA) de las ' + qM + ' u.', true); return; }
           if (!reEtiq && _pcVenc(fM) === 'VENCIDO') { _venc(l.cod, ' (' + s.ubicacion + ')', fM); return; }
-          partes.push({ lote: String(filas[cM].lote || '').trim().toUpperCase(), fecha: fM, cant: qM });
+          var lsM = _loteMalEscrito(filas[cM].lote, s.lotes);
+          if (lsM) { _pcMsg('⚠ ' + l.cod + ' (' + s.ubicacion + '): el lote es "' + lsM + '", no "' + String(filas[cM].lote).trim() + '". Escribilo igual que en el sistema.', true); return; }
+          partes.push({ lote: String(filas[cM].lote || '').trim(), fecha: fM, cant: qM });
           suma += qM;
         }
         if (suma !== s.cant) { _pcMsg('⚠ ' + l.cod + ' (' + s.ubicacion + ', de más): suman ' + suma + ' y se sacaron ' + s.cant, true); return; }
@@ -5560,7 +5573,7 @@ async function cuAviso() {
   } catch (e) {}
 }
 function _cuLeerInputs() {
-  document.querySelectorAll('.cu-l').forEach(function(el) { var r = _cu.filas[el.dataset.i]; if (r) r.lote = el.value.trim().toUpperCase(); });
+  document.querySelectorAll('.cu-l').forEach(function(el) { var r = _cu.filas[el.dataset.i]; if (r) r.lote = el.value.trim(); });
   document.querySelectorAll('.cu-f').forEach(function(el) { var r = _cu.filas[el.dataset.i]; if (r) r.fecha = el.value.trim(); });
   document.querySelectorAll('.cu-q').forEach(function(el) { var r = _cu.filas[el.dataset.i]; if (r) r.cant = el.value; });
 }
@@ -5654,8 +5667,8 @@ function cuFila(i, campo, v) {
   var r = _cu.filas[i];
   if (!r) return;
   if (campo === 'l') {
-    r.lote = String(v || '').trim().toUpperCase();
-    var L = (_cu.act.lotes || []).filter(function(x) { return String(x.lote).toUpperCase() === r.lote; })[0];
+    r.lote = String(v || '').trim();
+    var L = (_cu.act.lotes || []).filter(function(x) { return String(x.lote).trim() === r.lote; })[0];
     if (L && !r.fecha) r.fecha = L.fecha || '';
   } else if (campo === 'f') {
     r.fecha = _pcFechaNorm(v) || String(v || '').trim();
@@ -5685,6 +5698,8 @@ async function cuConfirmar(vencOk) {
       if (!f.lote && !f.fecha && !q) continue;
       if (q <= 0 || String(q) !== String(f.cant).trim()) { _cuMsg('⚠ Fila ' + (i + 1) + ': poné la cantidad', true); return; }
       if (!f.lote) { _cuMsg('⚠ Fila ' + (i + 1) + ': falta el lote', true); return; }
+      var lsC = _loteMalEscrito(f.lote, x.lotes);
+      if (lsC) { _cuMsg('⚠ Fila ' + (i + 1) + ': el lote es "' + escHtml(lsC) + '", no "' + escHtml(f.lote) + '". Escribilo igual que en el sistema.', true); return; }
       var fe = _pcFechaNorm(f.fecha);
       if (!fe) { _cuMsg('⚠ Fila ' + (i + 1) + ': falta la fecha de vencimiento (MM/AAAA)', true); return; }
       filas.push({ lote: f.lote, fecha: fe, cant: String(q) });
