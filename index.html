@@ -4697,9 +4697,30 @@ function _mpActiva() {
   var q = (d.partes || []).filter(function(p) { return ['SACANDO', 'CORREGIR', 'ASIGNADA'].indexOf(p.estado) > -1; })[0];
   return q ? q.idPedido : '';
 }
+// 14/12 (errores 3 y 22): lectura rápida. Redibujar borraba el campo de escaneo y el foco volvía a los 50 ms:
+// lo que mandaba el lector en ese hueco se perdía. Ahora el foco vuelve en el acto y se pasa lo leído a medias.
+function _scanRedibujar(cont, html, id) {
+  var viejo = document.getElementById(id);
+  var medio = viejo ? viejo.value : '';
+  cont.innerHTML = html;
+  var nuevo = document.getElementById(id);
+  if (!nuevo) return;
+  if (medio) nuevo.value = medio;
+  try { nuevo.focus({ preventScroll: true }); } catch (e) { nuevo.focus(); }
+}
+// Red: tecla del lector sin campo enfocado (foco en la página) → va al campo de escaneo visible.
+document.addEventListener('keydown', function(e) {
+  var a = document.activeElement;
+  if (a && a !== document.body && a !== document.documentElement) return;
+  if (e.ctrlKey || e.altKey || e.metaKey) return;
+  var s = document.getElementById('mc-scan') || document.getElementById('cu-scan');
+  if (!s || !s.offsetParent) return;
+  if (e.key === 'Enter') { e.preventDefault(); s.focus(); if (s.onkeydown) s.onkeydown.call(s, { key: 'Enter', preventDefault: function() {} }); return; }
+  if (e.key && e.key.length === 1) { e.preventDefault(); s.value += e.key; s.focus(); }
+}, true);
 function mpRender() {
   var el = document.getElementById('mp-lista');
-  if (el && _mc.datos) { el.innerHTML = _mcHtml(); setTimeout(function() { var i = document.getElementById('mc-scan'); if (i) i.focus(); }, 50); return; }
+  if (el && _mc.datos) { _scanRedibujar(el, _mcHtml(), 'mc-scan'); return; }
   if (!el || !_mp.datos) return;
   var partes = _mp.datos.partes || [];
   if (!partes.length) {
@@ -5562,7 +5583,7 @@ function _cuRender() {
     '<button class="btn btn-sm" onclick="cuVolver()"><i class="ti ti-arrow-left"></i> Volver</button></div>';
   html += '<div class="card" style="padding:14px 16px; margin-bottom:12px;">' +
     '<div style="font-size:13px; font-weight:700; margin-bottom:6px;">' + (_cu.escOk ? '✅ Ubicación escaneada. Escaneá las cajas/unidades (suman en la fila marcada ▶) o escribí la cantidad.' : '1) Escaneá la etiqueta de la ubicación') + '</div>' +
-    '<input id="cu-scan" type="text" autocomplete="off" placeholder="' + (_cu.escOk ? 'Escanear artículo' : 'Escanear ubicación') + '" onkeydown="if(event.key===\'Enter\'){cuScan(this.value); this.value=\'\';}" style="width:100%; padding:10px; font-size:15px;"></div>';
+    '<input id="cu-scan" type="text" autocomplete="off" placeholder="' + (_cu.escOk ? 'Escanear artículo' : 'Escanear ubicación') + '" onkeydown="if(event.key===\'Enter\'){ var v=this.value; this.value=\'\'; event.preventDefault(); cuScan(v); }" style="width:100%; padding:10px; font-size:15px;"></div>';
   if (_cu.escOk) {
     var tot = 0;
     html += '<div class="card" style="padding:14px 16px;">' + dl +
@@ -5585,8 +5606,7 @@ function _cuRender() {
     }
     html += '</div><div style="display:flex; justify-content:flex-end; margin-top:14px;"><button class="btn btn-primary" onclick="cuConfirmar()"' + (_cu.busy ? ' disabled' : '') + '><i class="ti ti-check"></i> Confirmar conteo</button></div>';
   }
-  c.innerHTML = html;
-  setTimeout(function() { var s = document.getElementById('cu-scan'); if (s) s.focus(); }, 50);
+  _scanRedibujar(c, html, 'cu-scan');
 }
 function cuAbrir(n) {
   var x = (_cu.lista || [])[n];
