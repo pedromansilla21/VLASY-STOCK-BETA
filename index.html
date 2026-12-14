@@ -3423,7 +3423,15 @@ async function suLoad() {
           max:        parseInt(row[8], 10) || 0,
           ubicacion:  String(row[9]  || '—').trim(),
           tipoUbi:    String(row[10] || '—').trim(),
-          estado:     String(row[11] || 'OK').trim(),
+          // 14/12 (24/34): si la col L (fórmula ACCION) viene vacía o con texto raro, se calcula acá con la misma regla
+          // (<= Min: REPONER URG · <= Óptimo: POSIBLE FALTANTE · más: OK). Antes, vacía = "OK" aunque estuviera en 0.
+          estado:     (function() {
+            var e = String(row[11] || '').trim().toUpperCase();
+            if (e === 'REPONER URG' || e === 'POSIBLE FALTANTE' || e === 'OK') return e;
+            var mn = parseInt(row[6], 10) || 0;
+            if (!mn && !optimo) return 'OK';
+            return stock <= mn ? 'REPONER URG' : stock <= optimo ? 'POSIBLE FALTANTE' : 'OK';
+          })(),
           codUbi:     String(row[12] || '—').trim(),
           // 19/11: N vacío = SIN CONTROL · CONTROLADA · DIFERENCIA; O = de más pendientes; P = fecha control; Q = quién
           control:    String(row[13] || '').trim().toUpperCase() || 'SIN CONTROL',
@@ -11842,7 +11850,7 @@ function guardarClasificacion() {
       fetch(GAS_URL, {
         method: 'POST',
         mode: 'no-cors',
-        body: JSON.stringify({ accion: 'guardarHistorialPalets', filas: _filasPaletEdit })
+        body: JSON.stringify({ accion: 'guardarHistorialPalets', filas: _filasPaletEdit, origen: 'EDICION', editadoPor: (CURRENT_USER && CURRENT_USER.name) || '' }) // 14/12 (18/19)
       });
            _verificarHistorialPalet(_filasPaletEdit).catch(function(){});
     }
