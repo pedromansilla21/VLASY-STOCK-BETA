@@ -7094,6 +7094,25 @@ async function finalizarControl(vencOk) {
     });
   }
 
+  // 14/12 (error 40, Pedro): la fecha tiene que ser real y completa: mes 1-12 y año de 4 cifras (2028, no 28 ni mes 13).
+  if (!remitoDatos.esReposicion && !_esRepFin) {
+    var _fOk = function(mes, anio) { var m = String(mes || '').trim(), a = String(anio || '').trim(); return /^\d{1,2}$/.test(m) && +m >= 1 && +m <= 12 && /^\d{4}$/.test(a) && +a >= 2000 && +a <= 2099; };
+    var _fTxt = function(f) {
+      var s = String(f || '').trim(), m;
+      if ((m = s.match(/^(\d+)-(\d+)(-\d{1,2}(T.*)?)?$/))) return _fOk(m[2], m[1]);   // AAAA-MM o AAAA-MM-DD(...)
+      if ((m = s.match(/^(\d+)\/(\d+)$/))) return _fOk(m[1], m[2]);                     // MM/AAAA
+      return false;
+    };
+    remito.concat((itemsFueraOC || []).filter(function(x) { return (x.unidadesTotal || 0) > 0; })).forEach(function(r) {
+      var desc = (r.desc || r.cod) + (r.unidadesTotal !== undefined && r.unidadesControladas === undefined ? ' (fuera de OC)' : '');
+      if (r.divisiones && r.divisiones.length > 0) {
+        r.divisiones.forEach(function(d, j) { if (d.mes && d.anio && !_fOk(d.mes, d.anio)) errores.push('• ' + desc + ' — Parte ' + (j+1) + ': fecha inválida (' + d.mes + '/' + d.anio + '). Mes de 1 a 12 y año con 4 cifras (ej: 05/2028).'); });
+      } else if (r.fechaLote && !/^[-–—\s]+$/.test(String(r.fechaLote)) && !_fTxt(r.fechaLote)) {
+        var _pp = String(r.fechaLote).split('-');
+        errores.push('• ' + desc + ': fecha inválida (' + (_pp.length === 2 ? _pp[1] + '/' + _pp[0] : r.fechaLote) + '). Mes de 1 a 12 y año con 4 cifras (ej: 05/2028).');
+      }
+    });
+  }
   if (errores.length > 0) {
     alert('No se puede finalizar. Revisá los siguientes campos:\n\n' + errores.join('\n'));
       clearTimeout(window._finTimer); window._busy_finalizarControl = false; return;
