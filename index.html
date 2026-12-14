@@ -3354,13 +3354,19 @@ async function suMandarControl() {
   var cods = Object.keys(_suElegidas), op = _val('su-ctrl-op');
   if (!cods.length || !op) return;
   window._busy_suCtrl = true;
+  // 14/12 (error 21): que se vea que está enviando y, al terminar, cartel claro + se sacan los tildes (no se puede mandar 2 veces)
+  var bar = document.getElementById('su-barra-ctrl');
+  if (bar) bar.innerHTML = '<b>⏳ Enviando ' + cods.length + ' ubicación(es) a ' + escHtml(op) + '…</b> no toques nada';
   try {
     var r = await _prPost({ accion: 'asignarControlUbic', usuario: (CURRENT_USER && CURRENT_USER.name) || '', operario: op, codigos: cods });
-    showToast('🔎 ' + (r.nuevas + r.cambiadas) + ' ubicación(es) para controlar → ' + r.operario);
     _suModoCtrl = false; _suElegidas = {};
+    _suPintarBarraCtrl();
+    suRenderizar(_suDatos);
+    _alertaGrande('ok', '✅ MANDADO', ((r.nuevas || 0) + (r.cambiadas || 0)) + ' ubicación(es) para controlar<br>→ <b>' + escHtml(r.operario || op) + '</b>');
     suRefresh();
   } catch (e) {
-    showToast('⛔ No se mandó: ' + e.message);
+    _suPintarBarraCtrl();
+    _alertaGrande('err', '⛔ NO SE MANDÓ', escHtml(e.message) + '<br><br>Probá de nuevo.');
   } finally {
     window._busy_suCtrl = false;
   }
@@ -5462,8 +5468,13 @@ function peRender() {
   document.getElementById('pe-lineas').innerHTML = d.lineas.map(function(l) {
     var tot = _peSumaLinea(l.idLinea), completa = tot >= l.pedida, falta = loc.faltas[l.idLinea], actual = p && p.idLinea === l.idLinea;
     var libres = (!completa && !falta) ? _peUbisLibres(l) : [];
-    var color = tot > l.pedida ? '#EF4444' : completa ? '#10B981' : falta ? '#F59E0B' : actual ? '#C084FC' : 'var(--c-border)';
-    var est = tot > l.pedida ? '⚠ Te pasaste ' + (tot - l.pedida) : completa ? '✅ Completo' : falta ? '⚠ Falta ' + (l.pedida - tot) + ': ' + escHtml(falta) : actual ? '▶ Sacando' : libres.length ? 'Pendiente' : '⛔ El sistema no tiene más: si hay, escaneá la ubicación y "Sacar de más"; si no, marcá Falta';
+    // 14/12 (error 36): sin ubicación cargada → texto claro y en rojo (antes gris casi invisible y decía "escaneá la ubicación")
+    var sinUbi = !completa && !falta && !actual && !libres.length && !_peUbisDe(l.cod).length;
+    var sinMas = !completa && !falta && !actual && !libres.length && !sinUbi;
+    var color = tot > l.pedida ? '#EF4444' : completa ? '#10B981' : falta ? '#F59E0B' : actual ? '#C084FC' : sinUbi ? '#EF4444' : sinMas ? '#F59E0B' : 'var(--c-border)';
+    var est = tot > l.pedida ? '⚠ Te pasaste ' + (tot - l.pedida) : completa ? '✅ Completo' : falta ? '⚠ Falta ' + (l.pedida - tot) + ': ' + escHtml(falta) : actual ? '▶ Sacando' : libres.length ? 'Pendiente' :
+      sinUbi ? '<b>⛔ Este artículo NO tiene ubicación cargada.</b> Tocá "⚠ Falta" y avisá a la oficina.' :
+      '<b>⛔ El sistema no tiene más:</b> si hay, escaneá la ubicación y "Sacar de más"; si no, marcá Falta';
     var det = Object.keys(loc.tomas[l.idLinea] || {}).map(function(c) { var u = _peUbi(c); return (u ? escHtml(u.ubic) : escHtml(c)) + ': ' + loc.tomas[l.idLinea][c]; }).join(' · ');
     var sigL = libres[0] || null;
     var ubis = (!completa && !falta && !actual) ? _peUbisDe(l.cod).map(function(u) {
@@ -9312,14 +9323,16 @@ function guardarOCActual() {
   
   // ── VALIDAR PROVEEDOR ──
   var proveedorSeleccionado = document.getElementById('rem-proveedor').value.trim();
-  if (!proveedorSeleccionado) {
-    showToast('❌ Debes seleccionar un proveedor');
+  // 14/12 (error 7): el aviso tiene que verse (antes era un toast chico de 2,5 s y parecía que no hacía nada)
+  var _provMal = function(html) {
+    var inp = document.getElementById('rem-proveedor');
+    if (inp) { inp.style.borderColor = '#EF4444'; inp.style.borderWidth = '2px'; inp.addEventListener('input', function f() { inp.style.borderColor = ''; inp.style.borderWidth = ''; inp.removeEventListener('input', f); }); }
+    _alertaGrande('err', '⛔ NO SE GUARDÓ', html, [{ t: 'Elegir el proveedor', f: "var p=document.getElementById('rem-proveedor');if(p){p.scrollIntoView({block:'center'});p.focus();}" }]);
     guardarOCActual._guardando = false;
-    return;
-  }
+  };
+  if (!proveedorSeleccionado) { _provMal('Falta el <b>proveedor</b>.'); return; }
   if (PROVEEDORES_LISTA.indexOf(proveedorSeleccionado) === -1) {
-    showToast('❌ El proveedor debe ser uno de la lista: ' + PROVEEDORES_LISTA.join(', '));
-    guardarOCActual._guardando = false;
+    _provMal('El proveedor <b>"' + escHtml(proveedorSeleccionado) + '"</b> no está en la lista.<br><br>Elegí uno de la lista (escribí las primeras letras y tocá el que aparece):<br><span style="font-size:14px;">' + PROVEEDORES_LISTA.map(escHtml).join(' · ') + '</span>');
     return;
   }
 
@@ -10335,9 +10348,12 @@ function mostrarConfirmEnvioEscaneo(oc) {
       (operarios.length > 0
         ? '<div style="margin-bottom:20px;">' +
             '<label style="font-size:11px;color:var(--c-text3);text-transform:uppercase;letter-spacing:.06em;display:block;margin-bottom:6px;">Asignar a operario</label>' +
-            '<select id="select-operario-envio" style="width:100%;padding:8px 10px;border-radius:var(--radius-sm);border:1.5px solid var(--c-accent);background:#1a3a5c;color:#fff;font-size:13px;font-weight:500;">' +
+            '<select id="select-operario-envio" onchange="this.style.borderColor=\'var(--c-accent)\';var m=document.getElementById(\'msg-operario-envio\');if(m)m.style.display=\'none\';" style="width:100%;padding:8px 10px;border-radius:var(--radius-sm);border:1.5px solid var(--c-accent);background:#1a3a5c;color:#fff;font-size:13px;font-weight:500;">' +
+              // 14/12 (error 12): sin operario elegido de entrada, para no mandarla al primero de la lista sin darse cuenta
+              '<option value="" selected>— Elegí el operario —</option>' +
               optsOperario +
             '</select>' +
+            '<div id="msg-operario-envio" style="display:none;margin-top:8px;padding:8px 10px;border-radius:var(--radius-sm);background:rgba(239,68,68,0.15);border:1px solid #EF4444;color:#EF4444;font-size:13px;font-weight:700;">⚠ Elegí a qué operario se la mandás</div>' +
           '</div>'
         : '<div style="margin-bottom:20px;padding:10px;background:rgba(245,158,11,0.1);border-radius:var(--radius-sm);border:1px solid var(--c-amber);font-size:12px;color:var(--c-amber);">⚠ No hay operarios con fila de alerta asignada en USUARIOS (col D).</div>'
       ) +
@@ -10350,7 +10366,13 @@ function mostrarConfirmEnvioEscaneo(oc) {
   var btnConfirm = document.getElementById('btn-confirm-envio');
   if (btnConfirm) btnConfirm.addEventListener('click', function(){
     var sel = document.getElementById('select-operario-envio');
-    var filaAlerta = sel ? parseInt(sel.value, 10) : 1;
+    var filaAlerta = sel ? parseInt(sel.value, 10) : NaN;
+    if (!(filaAlerta > 0)) {
+      if (sel) { sel.style.borderColor = '#EF4444'; sel.focus(); }
+      var mOp = document.getElementById('msg-operario-envio');
+      if (mOp) mOp.style.display = '';
+      return;
+    }
     _verificarYEnviar(oc.id, filaAlerta);
   });
 }
@@ -10595,7 +10617,20 @@ function verificarEstadoOperarioRep(filaAlerta) {
     });
 }
 
+// 14/12 (error 8): verificar el palet tarda ~7 s → el botón muestra "Enviando…" y no se puede tocar 2 veces
 async function enviarReposicion() {
+  if (window._repEnviando) return;
+  var btn = document.querySelector('[onclick="enviarReposicion()"]');
+  var txt = btn ? btn.innerHTML : '';
+  window._repEnviando = true;
+  if (btn) { btn.disabled = true; btn.innerHTML = '⏳ Enviando… esperá'; }
+  try { await _enviarReposicionInterno(); }
+  finally {
+    window._repEnviando = false;
+    if (btn) { btn.disabled = false; btn.innerHTML = txt; }
+  }
+}
+async function _enviarReposicionInterno() {
   if (!_reposicionOC) return;
   // Invalidar caché de stock de este palet — la reposición cambia los valores en el Sheet
   if (_reposicionOC.id) delete _paletStockData[_reposicionOC.id];
@@ -13685,7 +13720,10 @@ function showToast(msg) {
   t.className = 'toast';
   t.textContent = msg;
   document.getElementById('toast-container').appendChild(t);
-  setTimeout(function(){ t.style.opacity='0'; t.style.transform='translateX(20px)'; t.style.transition='all 0.3s'; setTimeout(function(){ t.remove(); }, 350); }, 2500);
+  // 14/12 (error 35): los avisos de error/freno duran más (con 2,5 s no se llegaban a leer)
+  var _tErr = /^\s*(⚠|⛔|❌)/.test(String(msg || ''));
+  if (_tErr) { t.style.background = '#7F1D1D'; t.style.color = '#fff'; t.style.fontWeight = '700'; }
+  setTimeout(function(){ t.style.opacity='0'; t.style.transform='translateX(20px)'; t.style.transition='all 0.3s'; setTimeout(function(){ t.remove(); }, 350); }, _tErr ? 6000 : 2500);
 }
 
 function descargar(contenido, nombre, tipo) {
