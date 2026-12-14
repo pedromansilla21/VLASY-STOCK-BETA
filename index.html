@@ -4576,9 +4576,12 @@ async function pcConfirmar() {
   if (!p || _pc.busy) return;
   _pcLeerInputs();
   var lotes = [], rechazos = [], ediciones = [];
+  // 14/12 (error 29, Pedro): un lote VENCIDO (<12 meses) NUNCA sale al cliente. Si la línea se re-etiqueta, vale la fecha nueva.
+  var _venc = function(cod, donde, f) { _pcMsg('⛔ ' + cod + donde + ': fecha ' + _pcFechaNorm(f) + ' VENCIDA (menos de 12 meses). No puede salir al cliente: cambiá el lote o marcá que la fecha no sirve.', true); };
   for (var a = 0; a < p.lineas.length; a++) {
     var l = p.lineas[a];
     if (l.estado !== 'PARA CONTROL') continue;
+    var reEtiq = !!(_pc.ed || {})[l.idLinea];
     if (_pc.rech[l.idLinea]) {
       var m = (_pc.mot[l.idLinea] || '').trim();
       if (!m) { _pcMsg('⚠ ' + l.cod + ': escribí por qué la fecha no sirve', true); return; }
@@ -4598,6 +4601,7 @@ async function pcConfirmar() {
           if (!qM) continue;
           var fM = _pcFechaNorm(filas[cM].fecha);
           if (!fM) { _pcMsg('⚠ ' + l.cod + ' (' + s.ubicacion + ', de más): poné la fecha de vencimiento (MM/AAAA) de las ' + qM + ' u.', true); return; }
+          if (!reEtiq && _pcVenc(fM) === 'VENCIDO') { _venc(l.cod, ' (' + s.ubicacion + ')', fM); return; }
           partes.push({ lote: String(filas[cM].lote || '').trim().toUpperCase(), fecha: fM, cant: qM });
           suma += qM;
         }
@@ -4614,6 +4618,7 @@ async function pcConfirmar() {
         if (vistos[L.lote]) { _pcMsg('⚠ ' + l.cod + ': el lote ' + L.lote + ' está dos veces', true); return; }
         vistos[L.lote] = 1;
         if (q > L.disponible) { _pcMsg('⚠ ' + l.cod + ': del lote ' + L.lote + ' hay ' + L.disponible + ' disponibles', true); return; }
+        if (q > 0 && !reEtiq && _pcVenc(L.fecha) === 'VENCIDO') { _venc(l.cod, ' lote ' + L.lote, L.fecha); return; }
         if (q > 0) { partes.push({ lote: L.lote, cant: q }); suma += q; }
       }
       if (suma !== s.cant) { _pcMsg('⚠ ' + l.cod + ' (' + s.ubicacion + '): los lotes suman ' + suma + ' y se sacaron ' + s.cant, true); return; }
@@ -4624,6 +4629,7 @@ async function pcConfirmar() {
       var fE = _pcFechaNorm(E.fecha);
       if (!fE) { _pcMsg('⚠ ' + l.cod + ' (editar): poné la fecha nueva (MM/AAAA)', true); return; }
       if (!E.quien) { _pcMsg('⚠ ' + l.cod + ' (editar): elegí quién lo re-etiquetó', true); return; }
+      if (_pcVenc(fE) === 'VENCIDO') { _venc(l.cod, ' (fecha nueva)', fE); return; }
       ediciones.push({ idLinea: l.idLinea, lote: E.lote || '', fecha: fE, editadoPor: E.quien });
     }
   }
@@ -5668,7 +5674,7 @@ function cuQuitarFila(i) {
   _cuRender();
 }
 function cuVacia(v) { _cuLeerInputs(); _cu.vacia = !!v; _cuRender(); }
-async function cuConfirmar() {
+async function cuConfirmar(vencOk) {
   var x = _cu.act;
   if (!x || _cu.busy || !_cu.escOk) return;
   _cuLeerInputs();
@@ -5685,6 +5691,14 @@ async function cuConfirmar() {
       tot += q;
     }
     if (!filas.length) { _cuMsg('⚠ Cargá lo que hay, o tildá "La ubicación está VACÍA"', true); return; }
+  }
+  // 14/12 (error 23, Pedro): lote VENCIDO (<12 meses) → se graba igual (es lo que hay), pero con cartel rojo que obliga a confirmar.
+  var venc = filas.filter(function(f) { return _pcVenc(f.fecha) === 'VENCIDO'; });
+  if (venc.length && vencOk !== true) {
+    _alertaGrande('err', '⛔ LOTE VENCIDO', venc.map(function(f) { return 'Lote <b>' + escHtml(f.lote) + '</b> vence <b>' + escHtml(f.fecha) + '</b> · ' + escHtml(f.cant) + ' u.'; }).join('<br>') +
+      '<br><br>Menos de 12 meses: <b>no se puede mandar a clientes</b>.<br>¿Revisaste la fecha en la caja y está bien?',
+      [{ t: 'Volver y revisar la fecha', f: '' }, { t: 'Sí, está vencido: guardar igual', f: 'cuConfirmar(true)' }]);
+    return;
   }
   if (!confirm('¿Confirmar el conteo de ' + x.ubic + '?\n\n' + (_cu.vacia ? 'VACÍA (0 u.)' : filas.map(function(f) { return 'Lote ' + f.lote + ' · ' + f.fecha + ' · ' + f.cant + ' u.'; }).join('\n') + '\nTotal: ' + tot + ' u.') +
     '\n\nLa ubicación queda con esto y pasa a CONTROLADA.')) return;
@@ -6986,7 +7000,7 @@ function _ajustarRegistroReposicion() {
   });
 }
 
-async function finalizarControl() {
+async function finalizarControl(vencOk) {
   if (window._busy_finalizarControl) return;
   window._busy_finalizarControl = true;
    clearTimeout(window._finTimer); window._finTimer = setTimeout(function(){
@@ -7083,6 +7097,24 @@ async function finalizarControl() {
   if (errores.length > 0) {
     alert('No se puede finalizar. Revisá los siguientes campos:\n\n' + errores.join('\n'));
       clearTimeout(window._finTimer); window._busy_finalizarControl = false; return;
+  }
+  // 14/12 (error 16, Pedro): fecha VENCIDA (<12 meses) en la recepción → se graba igual (la mercadería está),
+  // pero con cartel rojo que obliga a confirmar. En reposición no se controla fecha.
+  if (!remitoDatos.esReposicion && !_esRepFin && vencOk !== true) {
+    var _vencR = [];
+    var _chkV = function(desc, lote, f, u) { if (_pcVenc(f) === 'VENCIDO') _vencR.push('<b>' + escHtml(desc) + '</b> · lote ' + escHtml(lote || '—') + ' · vence <b>' + escHtml(_pcFechaNorm(f)) + '</b>' + (u ? ' · ' + u + ' u.' : '')); };
+    remito.concat((itemsFueraOC || []).filter(function(x) { return (x.unidadesTotal || 0) > 0; })).forEach(function(r) {
+      var desc = r.cod || r.desc;
+      if (r.divisiones && r.divisiones.length > 0) r.divisiones.forEach(function(d) { if (d.mes && d.anio) _chkV(desc, d.lote, d.mes + '/' + d.anio, parseInt(d.unidades, 10) || 0); });
+      else if ((r.unidadesControladas || r.unidadesTotal || 0) > 0) _chkV(desc, r.lote, r.fechaLote, r.unidadesControladas || r.unidadesTotal);
+    });
+    if (_vencR.length) {
+      clearTimeout(window._finTimer); window._busy_finalizarControl = false;
+      _alertaGrande('err', '⛔ FECHA VENCIDA', _vencR.join('<br>') +
+        '<br><br>Menos de 12 meses: <b>no se puede mandar a clientes</b>.<br>¿Revisaste la fecha en la caja y está bien?',
+        [{ t: 'Volver y revisar la fecha', f: '' }, { t: 'Sí, está vencido: finalizar igual', f: 'finalizarControl(true)' }]);
+      return;
+    }
   }
   // ── Fin validaciones ─────────────────────────────────────────────────────
 
