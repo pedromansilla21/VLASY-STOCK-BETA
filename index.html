@@ -7034,7 +7034,7 @@ function _ajustarRegistroReposicion() {
   });
 }
 
-async function finalizarControl(vencOk) {
+async function finalizarControl(vencOk, menosOk) {
   if (window._busy_finalizarControl) return;
   window._busy_finalizarControl = true;
    clearTimeout(window._finTimer); window._finTimer = setTimeout(function(){
@@ -7055,9 +7055,10 @@ async function finalizarControl(vencOk) {
   var _esRepFin = remitoDatos.esReposicion || String(remitoDatos.nro || '').indexOf('REP-') === 0;
   remito.forEach(function(r) {
     var desc = r.desc || r.cod;
-    // Reposición: tiene que dar exacto lo pedido, ni más ni menos
-    if (_esRepFin && (r.unidadesControladas || 0) !== _uEspBase(r)) {
-      errores.push('• ' + desc + ': se pidieron ' + _uEspBase(r) + ' u. y hay ' + (r.unidadesControladas || 0) + ' u. Tiene que dar exacto.');
+    // Reposición (15/12, Pedro): nunca MÁS de lo pedido. MENOS sí puede pasar (se encontró menos):
+    // se avisa con cartel grande más abajo y se descuenta solo lo escaneado.
+    if (_esRepFin && (r.unidadesControladas || 0) > _uEspBase(r)) {
+      errores.push('• ' + desc + ': se pidieron ' + _uEspBase(r) + ' u. y hay ' + (r.unidadesControladas || 0) + ' u. No se puede reponer MÁS de lo pedido.');
     }
     // Reposición: el lote tiene que ser el que se mandó a reponer (P211 04/11:
     // cambiaron Eo371 por EP872 y no se descontó nada)
@@ -7150,6 +7151,27 @@ async function finalizarControl(vencOk) {
   if (errores.length > 0) {
     alert('No se puede finalizar. Revisá los siguientes campos:\n\n' + errores.join('\n'));
       clearTimeout(window._finTimer); window._busy_finalizarControl = false; return;
+  }
+  // 15/12 (Pedro): REP con MENOS de lo pedido → cartel grande que obliga a confirmar.
+  // Sin nada escaneado no se finaliza (no hay qué descontar).
+  if (_esRepFin && menosOk !== true) {
+    var _totRep = remito.reduce(function(s, r) { return s + (r.unidadesControladas || 0); }, 0);
+    if (_totRep === 0) {
+      clearTimeout(window._finTimer); window._busy_finalizarControl = false;
+      _alertaGrande('err', '⛔ NO ESCANEASTE NADA', 'Esta reposición no tiene ninguna caja escaneada.<br><br>Escaneá lo que vas a reponer. Si en el palet no hay nada, avisá al supervisor.');
+      return;
+    }
+    var _menosR = remito.filter(function(r) { return (r.unidadesControladas || 0) < _uEspBase(r); }).map(function(r) {
+      var p = _uEspBase(r), e = r.unidadesControladas || 0;
+      return '<b>' + escHtml(r.cod || r.desc) + '</b>: pedido <b>' + p + '</b> u. · escaneado <b>' + e + '</b> u. · <span style="color:#EF4444;">faltan ' + (p - e) + '</span>';
+    });
+    if (_menosR.length) {
+      clearTimeout(window._finTimer); window._busy_finalizarControl = false;
+      _alertaGrande('err', '⚠ ESTÁS REPONIENDO MENOS DE LO PEDIDO', _menosR.join('<br>') +
+        '<br><br>Del palet se descuenta <b>solo lo escaneado</b>.<br>¿En el palet había menos?',
+        [{ t: 'Volver y seguir escaneando', f: '' }, { t: 'Sí, había menos: finalizar igual', f: 'finalizarControl(false, true)' }]);
+      return;
+    }
   }
   // 14/12 (error 16, Pedro): fecha VENCIDA (<12 meses) en la recepción → se graba igual (la mercadería está),
   // pero con cartel rojo que obliga a confirmar. En reposición no se controla fecha.
@@ -7265,6 +7287,9 @@ var incompletas = remito.filter(function(r){ return (r.unidadesControladas || 0)
     // Las OCs de reposición no se conservan en ordenes — se eliminan al finalizar
     // para que no aparezcan en el reporte. El descuento queda en HISTORIAL DE PALETS.
     if (ocIdx >= 0) { ordenes.splice(ocIdx, 1); }
+    // 15/12: la fila de la REP en ORDENES queda con lo último escaneado y "finalizado"
+    // (antes quedaba la copia vieja con 0 escaneado y el chequeo daba falsa alarma).
+    try { _escribirOrdenesEnFilas([ocObj]).catch(function(){ _addToQueue('guardarOrdenesFilas', [ocObj]); }); } catch (eRepH) {}
     // ── Descuento local del palet original ANTES del saveOrdenes ──
     // Esto evita la race condition de dos writes simultáneos al Sheet.
     // _restarEnHistorialPalets solo hará el call al GAS (restarCantPalet),
@@ -9321,6 +9346,19 @@ function getEstadoOC(oc) {
   return 'pendiente';
 }
 
+// 15/12 (Pedro, 4): validar la carga de un palet. El nombre no puede tener forma de ubicación
+// (caso IDI-C385 cargado como "IDI-01-C") y la ubicación es obligatoria (no "—" ni "S/U", caso P106).
+function _paletUbiError(palet, ubicacion) {
+  var p = String(palet || '').trim().toUpperCase().replace(/\s+/g, '');
+  var u = String(ubicacion || '').trim().toUpperCase().replace(/\s+/g, '');
+  var pareceUbi = function(x) { return /^P\d{1,3}-[A-Z]-\d{1,3}$/.test(x) || /^IDI-?\d{1,3}-[A-Z]$/.test(x) || /^\d{1,3}-[A-Z]-\d{1,3}$/.test(x); };
+  if (!p || /^[-–—]+$/.test(p)) return 'Falta el <b>N° de palet</b> (ej: P29 o IDI-C237).';
+  if (pareceUbi(p)) return 'El N° de palet <b>"' + escHtml(palet) + '"</b> parece una <b>ubicación</b>.<br><br>Poné el número del cartel del palet (ej: P29 o IDI-C237) y la ubicación va en su campo.';
+  if (!u || /^[-–—]+$/.test(u) || u === 'S/U' || u === 'SU' || u === 'SINUBICACION' || u === 'SINUBICACIÓN') return 'Falta la <b>ubicación</b> del palet (ej: P07-B-04 o IDI-01-A).<br><br>No se puede guardar un palet sin ubicación.';
+  if (u === p) return 'La ubicación no puede ser igual al N° de palet.';
+  return '';
+}
+
 function guardarOCActual() {
   // Protección doble click
   if (guardarOCActual._guardando) return;
@@ -9347,6 +9385,8 @@ function guardarOCActual() {
   // 24/11: no reutilizar un nombre de palet que todavía tiene otra O.C. (si no, sus filas viejas
   // quedan en HISTORIAL DE PALETS como stock falso, casos P24/P435). Primero eliminar o renombrar la vieja.
   if (document.getElementById('rem-es-palet') && document.getElementById('rem-es-palet').checked) {
+    var _errPU = _paletUbiError(document.getElementById('rem-palet').value, document.getElementById('rem-ubicacion') ? document.getElementById('rem-ubicacion').value : '');
+    if (_errPU) { _alertaGrande('err', '⛔ NO SE GUARDÓ', _errPU); guardarOCActual._guardando = false; return; }
     var _palNuevo = (document.getElementById('rem-palet').value || '').trim();
     var _npal = function(x){ return String(x || '').trim().toUpperCase(); };
     if (_palNuevo && _palNuevo !== '—') {
@@ -11049,7 +11089,33 @@ async function _ejecutarEnvioEscaneo(ocId, filaAlerta, enviadoPor /* === MULTITA
   showToast('\u2705 O.C. ' + oc.nro + ' cargada en escaneo');
 }
 
-function eliminarOC(ocId) {
+// 15/12 (Pedro, 2a): un palet con una REP abierta (mandada a un operario, aceptada o no) NO se puede eliminar
+// (caso P102: se eliminó con la REP en curso). Se mira ALERTAS (1 lectura por clic). Devuelve el id de la REP, '' o null si no se pudo leer.
+async function _repAbiertaDePalet(ocId) {
+  var pref = 'REP_' + ocId + '_';
+  try {
+    var rows = await sheetsRead('ALERTAS!A1:E10');
+    var hit = '';
+    (rows || []).forEach(function(r) {
+      var a = (r && r[0]) ? String(r[0]).trim() : '';
+      var p = a.split('|');
+      if (p[0].indexOf(pref) === 0) hit = p[0];
+      else if (p[0] === 'EN_ESCANEO' && String(p[1] || '').indexOf(pref) === 0) hit = p[1];
+      var lst = [];
+      try { lst = JSON.parse((r && r[4]) || '[]') || []; } catch (eL) { lst = []; }
+      (Array.isArray(lst) ? lst : []).forEach(function(t) { if (t && String(t.id || '').indexOf(pref) === 0) hit = String(t.id); });
+    });
+    return hit;
+  } catch (e) { return null; }
+}
+
+async function eliminarOC(ocId) {
+  var _ocChk = loadOrdenes().find(function(o){ return o.id === ocId; });
+  if (_ocChk && _ocChk.esPalet && !_ocChk.esReposicion) {
+    var _repA = await _repAbiertaDePalet(ocId);
+    if (_repA === null) { _alertaGrande('err', '⛔ NO SE PUDO COMPROBAR', 'No se pudo revisar si el palet tiene una reposición abierta (conexión).<br><br>No se eliminó nada. Probá de nuevo.'); return; }
+    if (_repA) { _alertaGrande('err', '⛔ TIENE UNA REPOSICIÓN ABIERTA', 'El palet <b>' + escHtml(_ocChk.palet || '') + '</b> tiene una reposición que un operario todavía no terminó.<br><br>No se puede eliminar hasta que se finalice o se elimine esa reposición.'); return; }
+  }
   var _ocConf = loadOrdenes().find(function(o){ return o.id === ocId; });
   var _esPaletFin = _ocConf && _ocConf.esPalet && !_ocConf.esReposicion && _ocConf.estadoManual === 'finalizado' && _ocConf.palet && _ocConf.palet !== '—';
   if (!confirm(_esPaletFin
@@ -11643,6 +11709,11 @@ function guardarClasificacion() {
   // 17/11: primero el GAS renombra el palet en HISTORIAL y ORDENES (renombrarPalet) y después se guarda la edición.
   if (clasOcIdEditar) {
     var _ocPrevPalet = loadOrdenes().find(function(o){ return o.id === clasOcIdEditar; });
+    // 15/12 (4): misma validación de palet/ubicación al editar un palet
+    if (_ocPrevPalet && _ocPrevPalet.esPalet && !_ocPrevPalet.esReposicion) {
+      var _errPUe = _paletUbiError(palet, ubicacion);
+      if (_errPUe) { showAlert(al, 'err', _errPUe.replace(/<br>/g, ' ').replace(/<[^>]+>/g, '')); _alertaGrande('err', '⛔ NO SE GUARDÓ', _errPUe); return; }
+    }
     var _viejoP = _ocPrevPalet ? String(_ocPrevPalet.palet || '—').trim() : '';
     if (_ocPrevPalet && _ocPrevPalet.esPalet && _ocPrevPalet.estadoManual === 'finalizado' && _viejoP !== (palet || '—')) {
       var _claveRen = clasOcIdEditar + '|' + palet;
