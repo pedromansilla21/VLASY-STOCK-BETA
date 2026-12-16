@@ -3037,7 +3037,9 @@ async function bpLoad() {
           vencida:    vencida,
           porVencer:  porVencer
         };
-      });
+      })
+      // 16/12 (Pedro): los lotes que quedaron en 0 (REP sacó todo) no se muestran; la fila sigue en la hoja
+      .filter(function(x) { return x.cant !== 0; });
 
     _bpCargado = true;
     bpRenderizarFiltrosMarca();
@@ -3281,6 +3283,9 @@ function suTotalMover() {
   var operario = document.getElementById('rp-operario').value;
   var filas = document.querySelectorAll('#rp-lotes tr');
   var n = 0;
+  // 16/12 (error 33): DESTINO = código de ubicación del picking (ej. 01004-4R01-APICKING), no "PICKING" a secas
+  var _pkDest = (_suDatos || []).find(function(x){ return x.cod === cod && /PICKING$/i.test(String(x.codUbi || '')); });
+  var _destinoTR = (_pkDest && _pkDest.codUbi) ? String(_pkDest.codUbi).trim() : 'PICKING';
   for (var v = 0; v < filas.length; v++) {
     var _inp = filas[v].querySelector('input');
     if (_inp.max !== '' && (parseInt(_inp.value, 10) || 0) > (parseInt(_inp.max, 10) || 0)) { showToast('⛔ Hay ' + _inp.max + ' u. disponibles en ese lote'); return; }
@@ -3292,7 +3297,7 @@ function suTotalMover() {
     await fetch(GAS_URL, { method: 'POST', mode: 'no-cors', body: JSON.stringify({
       accion: 'crearTareaReposicion', articulo: cod, lote: tds[2].textContent,
    fechaLote: tds[1].textContent, cant: cant, origen: filas[i].getAttribute('data-ubi') || 'RESERVA',
-      destino: 'PICKING', operario: operario }) });
+      destino: _destinoTR, operario: operario }) });
     n++;
   }
   if (n) {
@@ -3710,9 +3715,30 @@ function _pedEditable(l) {
   var e = String(l.estado || '');
   return !e || e === 'SIN ASIGNAR' || e === 'ANULADA' || (e === 'ASIGNADA' && !(l.sacada > 0));
 }
+// 16/12 (error 36): Matías ve al cargar el pedido qué artículos NO tienen ubicación (ni picking ni reserva).
+// 1 lectura de STOCK POR UBICACION col A la primera vez que agrega/abre algo (después queda en memoria).
+var _pedUbiCods = null, _pedUbiCargando = null;
+function _pedCodKey(c) { return String(c || '').trim().toUpperCase().replace(/^0+(?=\d)/, ''); }
+function _pedCargarUbis() {
+  if (_pedUbiCods) return Promise.resolve(_pedUbiCods);
+  if (_pedUbiCargando) return _pedUbiCargando;
+  _pedUbiCargando = sheetsRead('STOCK POR UBICACION!A3:A').then(function(rows) {
+    var s = {};
+    (rows || []).forEach(function(r) { var k = _pedCodKey(r && r[0]); if (k) s[k] = true; });
+    _pedUbiCods = s;
+    return s;
+  }).catch(function() { return null; }).finally(function() { _pedUbiCargando = null; });
+  return _pedUbiCargando;
+}
+function _pedSinUbi(l) { return !!(_pedUbiCods && l.cant > 0 && !_pedUbiCods[_pedCodKey(l.cod)]); }
+function _pedAvisoSinUbi() {
+  var sin = _ped.lineas.filter(_pedSinUbi).map(function(l) { return l.cod; });
+  if (sin.length) _pedAviso('⛔ Sin ubicación cargada: ' + sin.join(', ') + '. El operario no va a tener de dónde sacarlo (le va a salir "Falta"). Cargale ubicación o avisá.');
+}
 function _pedRender() {
   var tb = document.getElementById('ped-tbody');
   if (!tb) return;
+  if (!_pedUbiCods && _ped.lineas.length) _pedCargarUbis().then(function(s) { if (s) { _pedRender(); _pedAvisoSinUbi(); } });
   if (!_ped.lineas.length) { tb.innerHTML = '<tr><td colspan="6" style="text-align:center; color:var(--c-text3); padding:16px;">Sin artículos todavía</td></tr>'; return; }
   tb.innerHTML = _ped.lineas.map(function(l, i) {
     var ed = _pedEditable(l);
@@ -3722,7 +3748,7 @@ function _pedRender() {
       '<td class="mono">' + escHtml(l.cod) + '</td>' +
       '<td>' + escHtml(l.desc) + '</td>' +
       '<td style="text-align:center;">' + (ed ? '<input type="number" min="0" value="' + l.cant + '" style="width:80px; text-align:center;" onchange="pedCambiarLinea(' + i + ',\'cant\',this.value)">' : l.cant) + '</td>' +
-      '<td style="font-size:12px;">' + escHtml(est) + (ed ? '' : ' 🔒') + '</td>' +
+      '<td style="font-size:12px;">' + escHtml(est) + (ed ? '' : ' 🔒') + (_pedSinUbi(l) ? '<div style="color:#EF4444; font-weight:800;">⛔ SIN UBICACIÓN</div>' : '') + '</td>' +
       '<td>' + (ed && l.cant > 0 ? '<button type="button" class="btn btn-sm" onclick="pedQuitarLinea(' + i + ')" title="Quitar"><i class="ti ti-trash"></i></button>' : '') + '</td>' +
     '</tr>';
   }).join('');
@@ -3771,6 +3797,7 @@ function pedAgregarLinea() {
   _ped.cambios = true;
   _setVal('ped-art', ''); _setVal('ped-cant', ''); _pedArtDesc();
   _pedRender();
+  if (_pedUbiCods && !_pedUbiCods[_pedCodKey(cod)]) _pedAviso('⛔ ' + cod + ' NO tiene ubicación cargada. El operario no va a tener de dónde sacarlo (le va a salir "Falta"). Cargale ubicación o avisá.');
   var inp = document.getElementById('ped-art'); if (inp) inp.focus();
 }
 function pedCambiarLinea(i, campo, valor) {
@@ -3792,6 +3819,7 @@ function pedQuitarLinea(i) {
 function pedNuevo() {
   if (_pedHayCambios() && !confirm('El pedido tiene cambios sin guardar. ¿Empezar uno nuevo igual?')) return;
   _ped = { id: '', idNuevo: '', lineas: [], cambios: false, busy: false };
+  _pedUbiCods = null; // 16/12: se vuelve a leer en el próximo pedido (por si cargaron ubicaciones nuevas)
   ['ped-cliente', 'ped-nro', 'ped-hojas', 'ped-art', 'ped-cant', 'ped-hoja', 'ped-abrir-nro'].forEach(function(id) { _setVal(id, ''); }); _pedArtDesc();
   var nro = document.getElementById('ped-nro'); if (nro) nro.disabled = false;
   document.getElementById('ped-editando').textContent = '';
@@ -5010,8 +5038,10 @@ async function mcCerrar(igual) {
       try { localStorage.removeItem(_mcKey()); } catch (e) {}
       _mc.datos = null; _mc.aviso = null; _mc.busy = false;
       showToast('✅ Caja ' + r.nroCaja + ' cerrada. ' + (r.completo ? 'Pedido embalado completo' : 'Tu parte está embalada'));
-      await mpCargar();
+      // 16/12 (error 37): el cartel sale YA, antes de recargar la lista. Antes salía recién cuando terminaba la
+      // lectura (varios segundos): si en el medio se tocaba Actualizar, parecía que el cartel "volvía a aparecer".
       cartel();
+      await mpCargar();
       return;
     }
     _mc.aviso = { m: '✅ Caja ' + r.nroCaja + ' cerrada. Seguí con la Caja ' + _mc.datos.proxima, tipo: 'ok' };
@@ -5754,8 +5784,8 @@ async function cuConfirmar(vencOk) {
 function limpiarRemito() {
   if (remito.length > 0 && !confirm('Limpiar el remito actual?')) return;
   remito = [];
-  ['rem-nro','rem-proveedor','rem-lote','rem-palet','rem-contenedor','rem-obs','rem-operario'].forEach(function(id){
-    document.getElementById(id).value = '';
+  ['rem-nro','rem-proveedor','rem-lote','rem-palet','rem-contenedor','rem-obs','rem-operario','rem-ubicacion'].forEach(function(id){
+    var el = document.getElementById(id); if (el) el.value = ''; // 16/12 (error 14): + Ubicación
   });
   document.getElementById('rem-fecha').valueAsDate = new Date();
   renderTablaRemito();
@@ -7251,7 +7281,7 @@ var incompletas = remito.filter(function(r){ return (r.unidadesControladas || 0)
     paletOriginalId: remitoDatos.paletOriginalId || null,
     enviadoPor:      remitoDatos.enviadoPor || '',
     ubicacion:       remitoDatos.ubicacion || (document.getElementById('rem-ubicacion') ? document.getElementById('rem-ubicacion').value.trim() : '—') || '—',
-    lineas:          JSON.parse(JSON.stringify(remito)),
+    lineas:          JSON.parse(JSON.stringify(remito.concat(remitoDatos.lineasRetiradas || []))), // 16/12: + líneas retiradas por REP (ocultas al escanear)
     // El detalle de escaneos (registro) ya no viaja en esta celda — se
     // sincronizó aparte a la hoja "ESCANEOS" (ver arriba).
     itemsFueraOC: JSON.parse(JSON.stringify(itemsFueraOC)),
@@ -7580,9 +7610,7 @@ document.addEventListener('DOMContentLoaded', function() {
   updateBadgeOrdenes();
   // Abrir login si no hay sesión de usuario guardada
   setTimeout(function() {
-    syncUsuarios().then(function() {
-      renderLoginGrid();
-    });
+    syncUsuarios().then(function(us) { _refrescarLoginTrasSync(us); });
     if (!document.getElementById('modal-recover').classList.contains('open')) {
       abrirModalLogin(false);
     }
@@ -9419,7 +9447,7 @@ function guardarOCActual() {
     contenedor: document.getElementById('rem-contenedor').value.trim() || '—',
     responsable: document.getElementById('rem-operario').value.trim() || '—',
     obs: document.getElementById('rem-obs').value.trim() || '',
-    lineas: JSON.parse(JSON.stringify(remito)),
+    lineas: JSON.parse(JSON.stringify(remito.concat((remitoDatos && remitoDatos.ocId === idNuevo && remitoDatos.lineasRetiradas) || []))), // 16/12: + líneas retiradas por REP (ocultas al escanear)
     itemsFueraOC: JSON.parse(JSON.stringify(itemsFueraOC)),
     savedAt: new Date().toISOString(),
     nroDuplicado: duplicadoNro,
@@ -9462,7 +9490,8 @@ function guardarOCActual() {
   registro = [];
   itemsFueraOC = [];
   remitoDatos = {};
-  ['rem-nro','rem-proveedor','rem-lote','rem-palet','rem-contenedor','rem-obs','rem-operario'].forEach(function(id){
+  // 16/12 (error 14): también la Ubicación (quedaba la del palet anterior y se podía guardar el siguiente con la ubicación equivocada)
+  ['rem-nro','rem-proveedor','rem-lote','rem-palet','rem-contenedor','rem-obs','rem-operario','rem-ubicacion'].forEach(function(id){
     var el = document.getElementById(id);
     if (el) el.value = '';
   });
@@ -9757,6 +9786,7 @@ function renderOrdenes() {
     var estadoMCls   = 'badge-' + estadoM;
     // Badge escaneo auto
     var autoLabel = { pendiente: 'Sin escanear', parcial: 'En progreso', completo: '✓ Completo' }[estadoAuto];
+    if (estadoM === 'finalizado' && estadoAuto === 'parcial') autoLabel = '⚠ Con diferencias'; // 16/12 (error 20): "Finalizado" + "En progreso" a la vez confundía
     var autoCls   = { pendiente: 'badge-neutral', parcial: 'badge-info', completo: 'badge-ok' }[estadoAuto];
     var _lineasActivasRender = oc.lineas ? oc.lineas.filter(function(l){
       var fueRetiradoTotal = (l.cantUnidades||0) === 0;
@@ -10005,6 +10035,7 @@ function renderLineasOCTable(lineas, ocId) {
   var _lineasVis = lineas.filter(function(l){ return !_lineaRetiradaRep(l); });
   var total     = _lineasVis.length;
   var completas = _lineasVis.filter(function(l){ return (l.unidadesControladas||0) > 0 && (l.unidadesControladas||0) === _uEspBase(l); }).length;
+  var _sinEscVis = _lineasVis.filter(function(l){ return !((l.unidadesControladas||0) > 0) && _uEspBase(l) > 0; }).length;
   var conLote   = lineas.filter(function(l){
     return (l.lote && l.lote.trim()) ||
            (l.divisiones && l.divisiones.some(function(d){ return d.lote && String(d.lote).trim(); }));
@@ -10014,7 +10045,9 @@ function renderLineasOCTable(lineas, ocId) {
     '<div style="display:flex; gap:10px; flex-wrap:wrap; margin-bottom:12px;">' +
       '<span style="font-size:12px; background:var(--c-surface2); border:1px solid var(--c-border); border-radius:var(--radius-sm); padding:4px 12px; color:var(--c-text2);"><b>' + total + '</b> líneas</span>' +
       '<span style="font-size:12px; background:var(--c-green-bg); border:1px solid var(--c-green); border-radius:var(--radius-sm); padding:4px 12px; color:var(--c-green);">✓ <b>' + completas + '</b> completas</span>' +
-      (total - completas > 0 ? '<span style="font-size:12px; background:var(--c-red-bg,#2a1010); border:1px solid var(--c-red); border-radius:var(--radius-sm); padding:4px 12px; color:var(--c-red);">⚠ <b>' + (total-completas) + '</b> con diferencia</span>' : '') +
+      // 16/12 (error 13): lo que todavía no se escaneó es "sin escanear", no "con diferencia" (O.C. recién creada daba "⚠ 1 con diferencia")
+      (_sinEscVis > 0 ? '<span style="font-size:12px; background:var(--c-surface2); border:1px solid var(--c-border); border-radius:var(--radius-sm); padding:4px 12px; color:var(--c-text2);">⏳ <b>' + _sinEscVis + '</b> sin escanear</span>' : '') +
+      (total - completas - _sinEscVis > 0 ? '<span style="font-size:12px; background:var(--c-red-bg,#2a1010); border:1px solid var(--c-red); border-radius:var(--radius-sm); padding:4px 12px; color:var(--c-red);">⚠ <b>' + (total - completas - _sinEscVis) + '</b> con diferencia</span>' : '') +
       (conLote > 0 ? '<span style="font-size:12px; background:var(--c-surface2); border:1px solid var(--c-border); border-radius:var(--radius-sm); padding:4px 12px; color:var(--c-text2);"><i class="ti ti-tag"></i> <b>' + conLote + '</b> con lote</span>' : '') +
     '</div>';
 
@@ -11049,6 +11082,16 @@ async function _ejecutarEnvioEscaneo(ocId, filaAlerta, enviadoPor /* === MULTITA
     fechaInicioEscaneo: new Date().toLocaleDateString('es-AR', {day:'2-digit', month:'2-digit', year:'numeric'})
   };
    remito        = JSON.parse(JSON.stringify(oc.lineas));
+  // 16/12 (fantasma P227): palet reenviado al escaneo → las líneas que la reposición dejó en 0 NO se muestran
+  // (aparecían 0/480 como si faltaran). No se pierden: quedan aparte y se vuelven a sumar a la O.C. al guardar/finalizar.
+  remitoDatos.lineasRetiradas = [];
+  if (oc.esPalet && !oc.esReposicion && String(oc.nro || '').indexOf('REP-') !== 0) {
+    var _visibles = [];
+    remito.forEach(function(l) {
+      if (_lineaRetiradaRep(l) && !(l.unidadesControladas > 0)) remitoDatos.lineasRetiradas.push(l); else _visibles.push(l);
+    });
+    if (_visibles.length > 0) remito = _visibles; else remitoDatos.lineasRetiradas = [];
+  }
   registro      = JSON.parse(JSON.stringify(oc.registro || []));
   itemsFueraOC  = JSON.parse(JSON.stringify(oc.itemsFueraOC || []));
   var elAlertScan = document.getElementById('alert-scan');
@@ -11828,6 +11871,22 @@ function guardarClasificacion() {
     savedAt: new Date().toISOString()
   });
 
+  // 16/12 (error 20): editar un palet FINALIZADO cambia la cantidad real (va al HISTORIAL), pero lo "controlado"
+  // quedaba con el número viejo → la tarjeta mostraba a la vez "Finalizado" y "En progreso 0/1" + "+1 caja".
+  // Lo que manda es lo ESCANEADO que pone el admin (es lo que va al HISTORIAL, _firmaLineaHist): si lo cambió,
+  // el esperado de esa línea pasa a ser ese mismo número (el palet tiene eso). No cambia nada del HISTORIAL.
+  if (clasOcIdEditar && ocObj.esPalet && !ocObj.esReposicion && ocBase.estadoManual === 'finalizado') {
+    (ocObj.lineas || []).forEach(function(l) {
+      var antes = (ocBase.lineas || []).find(function(x){ return String(x.cod) === String(l.cod); });
+      var ctrl = l.unidadesControladas || 0;
+      if (ctrl > 0 && (!antes || (antes.unidadesControladas || 0) !== ctrl)) {
+        l.cantUnidades = ctrl;
+        l.cantUnidadesAlEscaneo = ctrl;
+        if (l.cantCaja > 0) l.cajasEsperadas = Math.ceil(ctrl / l.cantCaja);
+      }
+    });
+  }
+
   // 04/12: en un palet, no reescribir en HISTORIAL artículos con 2+ partes del
   // mismo lote + fecha (todas las filas llevan el palet de la O.C.). Solo los
   // artículos que se van a reescribir; Editar no cambia lotes → corregir antes.
@@ -12573,6 +12632,13 @@ function renderRolesGrid() {
   var grid   = document.getElementById('login-roles-grid');
   if (!grid) return;
   grid.innerHTML = '';
+  // 16/12 (error 15): primera carga en una tablet/pestaña nueva → todavía no llegó la lista de usuarios
+  if (users.length === 0) {
+    grid.innerHTML = window._loginUsuariosFallo
+      ? '<div style="grid-column:1/-1; text-align:center; color:#EF4444; font-weight:700; padding:12px;">No se pudieron cargar los usuarios (conexión).<br><button class="btn btn-primary" style="margin-top:10px;" onclick="_reintentarUsuariosLogin()">Reintentar</button></div>'
+      : '<div style="grid-column:1/-1; text-align:center; color:var(--c-text2); padding:12px;">⏳ Cargando usuarios…</div>';
+    return;
+  }
 
   // Obtener roles únicos presentes en los usuarios
   var rolesPresentes = [];
@@ -12599,6 +12665,21 @@ function renderRolesGrid() {
     card.addEventListener('click', function(){ seleccionarRol(rol); });
     grid.appendChild(card);
   });
+}
+
+// 16/12 (error 15): al llegar la lista de usuarios, redibujar el paso en el que está el login
+// (antes solo se redibujaba la grilla de usuarios y la de roles quedaba vacía hasta recargar).
+function _refrescarLoginTrasSync(us) {
+  window._loginUsuariosFallo = !us && loadUsers().length === 0;
+  var modal = document.getElementById('modal-login');
+  if (!modal || !modal.classList.contains('open')) return;
+  if (_loginRolSeleccionado) renderLoginGrid();
+  else renderRolesGrid();
+}
+function _reintentarUsuariosLogin() {
+  window._loginUsuariosFallo = false;
+  renderRolesGrid();
+  syncUsuarios().then(function(us) { _refrescarLoginTrasSync(us); });
 }
 
 function seleccionarRol(rol) {
@@ -12983,20 +13064,24 @@ function _checkTareaReposicion() {
   _busy_checkTareaRep = true;
   sheetsRead('ALERTAS!D' + CURRENT_USER.filaAlerta).then(function(rows) {
     var val = (rows && rows[0] && rows[0][0]) ? String(rows[0][0]).trim() : '';
-    if (val.indexOf('TAREA_REPOSICION|') !== 0 || val === _tareaRepVista) return;
+    // 16/12 (error 31): sin tarea en col D → la lista de "Mis tareas" queda sin tareas de reposición
+    if (val.indexOf('TAREA_REPOSICION|') !== 0) { window._tareasRepMias = []; if (typeof _mtUI === 'function') _mtUI(); return; }
     return sheetsRead('TAREAS REPOSICION!A2:J').then(function(t) {
-      _tareaRepVista = val;
       var mias = (t || []).filter(function(r) {
       return String(r[8]).trim() === CURRENT_USER.name && (String(r[9]).trim() === 'PENDIENTE' || String(r[9]).trim() === 'RETIRADA');
       });
+      // 16/12 (error 31): siempre al día para que "Mis tareas" las cuente y las muestre
+      window._tareasRepMias = mias;
+      if (typeof _mtUI === 'function') _mtUI();
+      if (val === _tareaRepVista) return;   // el cartel sale una sola vez por tarea nueva
+      _tareaRepVista = val;
       if (!mias.length || document.getElementById('modal-tarea-rep')) return;
-        window._tareasRepMias = mias;
       var lista = mias.map(function(r) {
         return '<div style="font-size:13px;margin:6px 0;">' + escHtml(String(r[2])) + ' · lote ' + escHtml(String(r[3])) + ' · <b>' + escHtml(String(r[5])) + ' u</b></div>';
       }).join('');
       var ov = document.createElement('div');
       ov.id = 'modal-tarea-rep';
-      ov.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,0.65);display:flex;align-items:center;justify-content:center;z-index:9999;';
+      ov.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,0.65);display:flex;align-items:center;justify-content:center;z-index:10001;'; // 16/12: arriba de "Mis tareas" (10000)
       ov.innerHTML = '<div style="background:var(--c-surface2);border-radius:16px;padding:28px;max-width:400px;width:90%;text-align:center;">' +
         '<div style="font-size:18px;font-weight:700;margin-bottom:12px;">Tarea de reposición</div>' +
         '<div style="font-size:12px;color:var(--c-text3);margin-bottom:8px;">RESERVA → PICKING</div>' + lista +
@@ -13030,6 +13115,9 @@ function _renderBannerTarea() {
 
 async function _verTareas() {
   var m = document.getElementById('modal-tarea-rep'); if (m) m.remove();
+  // 16/12 (error 31): llevar a Escaneo, que es donde se ven y se hacen las tareas de reposición
+  if (typeof _mtCerrarModal === 'function') _mtCerrarModal();
+  if (typeof switchPanel === 'function') switchPanel('scanner');
   window._tareasRepPend = (window._tareasRepMias || []).slice();
   try {
     var rows = await sheetsRead('STOCK POR UBICACION!A2:M');
@@ -13078,12 +13166,31 @@ function _htmlFilasTareas() {
       '<td></td></tr>';
   }).join('');
 }
+// 16/12 (error 32): etiqueta de ubicación (termina en PICKING / RESERVA / REPOSICION)
+function _pareceCodUbicacion(raw) { return /(PICKING|RESERVA|REPOSICION)$/i.test(String(raw || '').trim()); }
+// Cartel rojo de la tarea en Escaneo; con '' se borra (antes quedaba pegado después de escanear bien)
+function _avisoTareaScan(html) {
+  var al = document.getElementById('alert-scan');
+  if (!al) return;
+  if (!html) { if (al.classList.contains('alert-err')) { al.innerHTML = ''; al.className = 'alert'; } return; }
+  showAlert(al, 'err', html);
+  if (typeof flashBar === 'function') flashBar('err');
+}
 function _procesarScanTarea(raw) {
   var T = window._tareaRepActiva;
   if (!T) {
     var grupos = _tareasAgrupadas();
       var g = grupos.find(function(x){ return (x.estado === 'RETIRADA' ? x.destino : x.origen) === raw; });
-    if (!g) return false;
+    if (!g) {
+      // 16/12 (error 32): escaneó una UBICACIÓN que no es la de la tarea → decirlo claro (antes: "Código no encontrado en la base")
+      if (_pareceCodUbicacion(raw) && grupos.length) {
+        var gEsp = grupos.find(function(x){ return x.estado === 'RETIRADA'; }) || grupos[0];
+        _avisoTareaScan('⛔ Esa no es la ubicación de la tarea. Escaneá <b>' + escHtml(gEsp.estado === 'RETIRADA' ? gEsp.destino : gEsp.origen) + '</b>');
+        return true;
+      }
+      return false;
+    }
+    _avisoTareaScan('');
     // Mercadería retirada sin ubicar: primero hay que ponerla, antes de otra tarea
     var gRet = grupos.find(function(x){ return x.estado === 'RETIRADA'; });
     if (gRet && g.estado !== 'RETIRADA') { showToast('⚠ Primero dejá lo que retiraste en ' + gRet.destino); return true; }
@@ -13097,9 +13204,11 @@ function _procesarScanTarea(raw) {
     return true;
   }
   if (T.hecha) { showToast('Reposición completa'); return true; }
-  if (raw === T.ubiOrigen) { showToast('Origen ya escaneado. Escaneá los artículos'); return true; }
+  if (raw === T.ubiOrigen) { _avisoTareaScan(''); showToast('Origen ya escaneado. Escaneá los artículos'); return true; }
   var artT = db.find(function(a){ return String(a.cbCaja).trim() === raw || String(a.cbSuelto).trim() === raw || String(a.cod).trim() === raw; });
+  if (!artT && _pareceCodUbicacion(raw)) { _avisoTareaScan('⛔ Esa no es la ubicación de la tarea (' + escHtml(T.ubiOrigen) + '). Escaneá los artículos.'); return true; } // 16/12 (error 32)
   if (!artT) { showToast('Código no encontrado: ' + raw); return true; }
+  _avisoTareaScan('');
   if (String(artT.cod).trim() !== String(T.cod).trim()) { showToast('⛔ ' + (artT.desc || artT.cod) + ' no es de esta tarea'); return true; }
   var esCajaT = !!artT.cbCaja && String(artT.cbCaja).trim() === raw;
   var uT = esCajaT ? (parseInt(artT.cantCaja, 10) || 0) : (parseInt(artT.unidSuelto, 10) || 1);
@@ -14515,6 +14624,8 @@ function _mtPost(payload) {
       return d.data;
     });
 }
+// 16/12 (error 31): tareas RESERVA → PICKING del operario (las llena _checkTareaReposicion con Revisar alertas)
+function _mtTareasTR() { return (window._tareasRepMias || []).filter(function(r) { return r && r[2]; }); }
 function _mtEsc(s) { return (typeof escHtml === 'function') ? escHtml(String(s == null ? '' : s)) : String(s == null ? '' : s); }
 
 // ── Supervisor: sumar la tarea a la lista del operario (mismo envío de siempre) ──
@@ -14696,9 +14807,17 @@ function _mtAbrirLista(leer) {
         '<button style="' + _mtBtnGrande + 'background:' + (enCurso ? '#2563eb' : '#16a34a') + ';color:#fff;" onclick="' + _mtBtnId(t.id) + '">▶ ' + (enCurso ? 'SEGUIR' : 'EMPEZAR') + '</button>' +
       '</div>';
   }).join('');
+  // 16/12 (error 31): las tareas RESERVA → PICKING (hoja TAREAS REPOSICION) también aparecen en la lista
+  var _trM = _mtTareasTR();
+  if (_trM.length) filas += '<div style="border:2px solid #d97706;border-radius:12px;padding:14px;margin-bottom:12px;text-align:left;">' +
+      '<div style="font-size:18px;font-weight:800;">' + (_mtCola.length + 1) + '. 🔁 RESERVA → PICKING</div>' +
+      _trM.map(function(r) { return '<div style="font-size:16px;margin:4px 0;">' + _mtEsc(r[2]) + ' · lote ' + _mtEsc(r[3]) + ' · <b>' + _mtEsc(r[5]) + ' u.</b></div>'; }).join('') +
+      '<button style="' + _mtBtnGrande + 'background:#d97706;color:#fff;" onclick="_verTareas()">▶ IR A HACERLA</button>' +
+    '</div>';
+  var _totMt = _mtCola.length + (_trM.length ? 1 : 0);
   m.innerHTML =
     '<div style="background:var(--c-surface,#fff);color:var(--c-text,#111);border-radius:14px;padding:22px 18px;max-width:520px;width:100%;max-height:92vh;overflow-y:auto;box-shadow:0 8px 32px rgba(0,0,0,0.4);">' +
-      '<div style="font-size:24px;font-weight:800;margin-bottom:14px;text-align:center;">📋 Mis tareas (' + _mtCola.length + ')</div>' +
+      '<div style="font-size:24px;font-weight:800;margin-bottom:14px;text-align:center;">📋 Mis tareas (' + _totMt + ')</div>' +
       (leer ? '<div id="mt-leyendo" style="font-size:15px;text-align:center;color:var(--c-text3,#666);margin-bottom:10px;">Buscando tareas nuevas...</div>' : '') +
       (filas || '<div style="font-size:18px;text-align:center;padding:20px 6px;">No tenés tareas.<br><br>Cuando te manden una, tocá <b>🔄 Revisar alertas</b>.</div>') +
       '<button style="' + _mtBtnGrande + 'background:#e5e7eb;color:#111;" onclick="_mtCerrarModal()">Cerrar</button>' +
@@ -14802,7 +14921,7 @@ function _mtUI() {
       rev.insertAdjacentElement('afterend', b);
     }
   }
-  if (b) { b.style.display = es ? '' : 'none'; b.textContent = '📋 Mis tareas (' + (es ? _mtCola.length : 0) + ')'; }
+  if (b) { b.style.display = es ? '' : 'none'; b.textContent = '📋 Mis tareas (' + (es ? _mtCola.length + (_mtTareasTR().length ? 1 : 0) : 0) + ')'; }
   var d = document.getElementById('mt-btn-devolver');
   if (!d) {
     var row = document.querySelector('#panel-scanner .btn-row');
