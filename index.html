@@ -2221,14 +2221,14 @@
 
     <!-- PASO 1: Selección de rol -->
     <div id="login-step-rol">
-      <div class="login-sub">Seleccioná tu rol para continuar</div>
+      <div class="login-sub">Tocá tu nombre para continuar</div>
       <div class="roles-grid" id="login-roles-grid"></div>
     </div>
 
     <!-- PASO 2: Selección de usuario -->
     <div id="login-step-usuario" style="display:none;">
       <button class="login-back-btn" onclick="volverARoles()">
-        <i class="ti ti-arrow-left"></i> Volver a roles
+        <i class="ti ti-arrow-left"></i> Volver a nombres
       </button>
       <div id="login-rol-badge-wrap" style="text-align:center;"></div>
       <div class="user-grid" id="login-user-grid"></div>
@@ -2721,7 +2721,7 @@ function switchPanel(name) {
     var inp = document.getElementById('input-escaneado-por');
     if (inp && !inp.value && CURRENT_USER) inp.value = CURRENT_USER.name;
   }
-  document.getElementById('nav-' + name).classList.add('active');
+  var _navEl = document.getElementById('nav-' + name); if (_navEl) _navEl.classList.add('active'); // 17/12: completar-control no tiene botón en el menú (tiraba error)
   if (name === 'scanner') {
     setTimeout(function(){ (document.getElementById('picking-beta-scan') || document.getElementById('scan-input')).focus(); }, 80);
   }
@@ -3256,7 +3256,8 @@ async function suAbrirReponer(cod) {
       return '<tr data-ubi="' + l.ubi + '"><td>' + l.cant + (sc ? ' <span style="font-size:10px; color:var(--c-text3);">sin control</span>' : '') + '</td><td>' + l.fecha + '</td><td>' + l.lote +
         '</td><td><input type="number" min="0"' + (sc ? '' : ' max="' + l.cant + '"') + ' value="0" oninput="suTotalMover()"></td></tr>';
     }).join('');
-       document.getElementById('rp-operario').innerHTML = loadUsers().filter(function(u){ return u.rol === 'operario' && u.filaAlerta; }).map(function(u) {
+       // 17/12 (pruebas 7): sin operario por defecto, hay que elegirlo
+       document.getElementById('rp-operario').innerHTML = '<option value="" selected>— Elegí el operario —</option>' + loadUsers().filter(function(u){ return u.rol === 'operario' && u.filaAlerta; }).map(function(u) {
       return '<option value="' + u.name + '">' + u.name + '</option>';
     }).join('');
     document.getElementById('modal-reponer-ubicacion').classList.add('open');
@@ -3281,6 +3282,7 @@ function suTotalMover() {
  async function _suCrearTarea() {
   var cod = document.getElementById('rp-cod').textContent;
   var operario = document.getElementById('rp-operario').value;
+  if (!operario) { _alertaGrande('err', '⛔ FALTA EL OPERARIO', 'Elegí a quién le mandás la tarea.'); return; }
   var filas = document.querySelectorAll('#rp-lotes tr');
   var n = 0;
   // 16/12 (error 33): DESTINO = código de ubicación del picking (ej. 01004-4R01-APICKING), no "PICKING" a secas
@@ -3349,7 +3351,7 @@ function _suPintarBarraCtrl() {
   var prev = _val('su-ctrl-op');
   bar.style.display = '';
   bar.innerHTML = '<b>' + n + '</b> ubicación(es) elegida(s). Mandar a controlar a ' +
-    '<select id="su-ctrl-op" style="padding:6px 8px; margin:0 6px;">' + ops.map(function(u) { return '<option' + (u.name === prev ? ' selected' : '') + '>' + escHtml(u.name) + '</option>'; }).join('') + '</select>' +
+    '<select id="su-ctrl-op" style="padding:6px 8px; margin:0 6px;"><option value=""' + (prev ? '' : ' selected') + '>— Elegí el operario —</option>' + ops.map(function(u) { return '<option' + (u.name === prev ? ' selected' : '') + '>' + escHtml(u.name) + '</option>'; }).join('') + '</select>' +
     '<button class="btn btn-primary btn-sm" onclick="suMandarControl()"' + (n ? '' : ' disabled') + '><i class="ti ti-send"></i> Mandar</button> ' +
     '<button class="btn btn-sm" onclick="suModoControl()">Cancelar</button>' +
     '<div style="font-size:12px; color:var(--c-text3); margin-top:6px;">Tildá las ubicaciones en la lista. Al contar, la ubicación queda CONTROLADA con lo que cuente el operario.</div>';
@@ -3357,7 +3359,8 @@ function _suPintarBarraCtrl() {
 async function suMandarControl() {
   if (window._busy_suCtrl) return;
   var cods = Object.keys(_suElegidas), op = _val('su-ctrl-op');
-  if (!cods.length || !op) return;
+  if (!cods.length) return;
+  if (!op) { _alertaGrande('err', '⛔ FALTA EL OPERARIO', 'Elegí a quién le mandás el control.'); return; }
   window._busy_suCtrl = true;
   // 14/12 (error 21): que se vea que está enviando y, al terminar, cartel claro + se sacan los tildes (no se puede mandar 2 veces)
   var bar = document.getElementById('su-barra-ctrl');
@@ -3595,7 +3598,7 @@ function addLineaRemito() {
   acSelectedIndex = -1;
   document.getElementById('rem-art-search').focus();
   triggerAutosave();
-  showToast('Línea agregada: ' + art.desc + ' — ' + cantUnidades + ' unidades → ' + cajasEsperadas + ' caja' + (cajasEsperadas !== 1 ? 's' : ''));
+  showToast('Línea agregada: ' + art.desc + ' — ' + cantUnidades + ' unidades'); // 17/12 (Pedro): sin cajas
 }
 
 function borrarLinea(i) {
@@ -3943,7 +3946,7 @@ function _alertaGrande(tipo, tit, html, botones) {
   var el = document.getElementById('alerta-grande');
   if (!el) { el = document.createElement('div'); el.id = 'alerta-grande'; document.body.appendChild(el); }
   botones = botones && botones.length ? botones : [{ t: 'Entendido', f: '' }];
-  el.innerHTML = '<div style="position:fixed; inset:0; z-index:10000; background:rgba(0,0,0,.75); display:flex; align-items:center; justify-content:center; padding:16px;">' +
+  el.innerHTML = '<div style="position:fixed; inset:0; z-index:10100; background:rgba(0,0,0,.75); display:flex; align-items:center; justify-content:center; padding:16px;">' +
     '<div style="background:var(--c-surface, #161b22); border:4px solid ' + c + '; border-radius:16px; padding:22px; max-width:520px; width:100%; text-align:center;">' +
       '<div style="font-size:30px; font-weight:900; color:' + c + ';">' + tit + '</div>' +
       '<div style="font-size:18px; margin-top:12px; line-height:1.4; color:var(--c-text);">' + html + '</div>' +
@@ -4774,9 +4777,9 @@ document.addEventListener('keydown', function(e) {
   var a = document.activeElement;
   if (a && a !== document.body && a !== document.documentElement) return;
   if (e.ctrlKey || e.altKey || e.metaKey) return;
-  var s = document.getElementById('mc-scan') || document.getElementById('cu-scan');
+  var s = document.getElementById('mc-scan') || document.getElementById('cu-scan') || document.getElementById('picking-beta-scan');
   if (!s || !s.offsetParent) return;
-  if (e.key === 'Enter') { e.preventDefault(); s.focus(); if (s.onkeydown) s.onkeydown.call(s, { key: 'Enter', preventDefault: function() {} }); return; }
+  if (e.key === 'Enter') { e.preventDefault(); s.focus(); if (s.onkeydown) s.onkeydown.call(s, { key: 'Enter', preventDefault: function() {} }); else s.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); return; }
   if (e.key && e.key.length === 1) { e.preventDefault(); s.value += e.key; s.focus(); }
 }, true);
 function mpRender() {
@@ -6175,6 +6178,9 @@ function mostrarPanelConfirmacionRack(ocObj) {
     var colorUbi = linea.tipoUbicacion === 'PICKING' ? '#4CAF7D' : '#5BBFD6';
     var cajasRestantes = linea.cajasEsperadas - linea.cajasConfirmadas;
     var pct = linea.cajasEsperadas > 0 ? Math.round((linea.cajasConfirmadas / linea.cajasEsperadas) * 100) : 0;
+    // 17/12 (pruebas 3): lectura rápida, igual que Cajas (14/12): guardar lo leído a medias y devolver el foco en el acto
+    var _viejoScan = document.getElementById('picking-beta-scan');
+    var _medioScan = _viejoScan ? _viejoScan.value : '';
 
     overlay.innerHTML =
       '<div style="background:#1c2128;border:1.5px solid ' + colorUbi + ';border-radius:14px;width:100%;max-width:440px;padding:0;font-family:inherit;overflow:hidden;">' +
@@ -6216,11 +6222,14 @@ function mostrarPanelConfirmacionRack(ocObj) {
       '</div>';
       '</div>';
 
-    // Focus al input
-    setTimeout(function() {
-      var inp = document.getElementById('picking-beta-scan');
-      if (inp) inp.focus();
-    }, 80);
+    // Focus al input: en el acto (antes a los 80 ms se perdían lecturas seguidas)
+    (function() {
+      var inp0 = document.getElementById('picking-beta-scan');
+      if (!inp0) return;
+      if (_medioScan) inp0.value = _medioScan;
+      try { inp0.focus({ preventScroll: true }); } catch (e) { inp0.focus(); }
+      setTimeout(function() { if (document.activeElement !== inp0 && inp0.isConnected) inp0.focus(); }, 80);
+    })();
 
     // Sin Cancelar: ubicar es obligatorio. El palet ya descontó; si se cierra la
     // pestaña, el panel vuelve a salir al entrar (_checkPendingRack).
@@ -6260,17 +6269,17 @@ function mostrarPanelConfirmacionRack(ocObj) {
           return String(r[12] || '').trim() === codigoEsc;
         });
         if (!fila) {
-          showToast('⚠ Código no encontrado en STOCK POR UBICACION. Verificá la posición.');
+          _alertaGrande('err', '⛔ UBICACIÓN NO ENCONTRADA', 'Ese código no está en Stock por Ubicación. Verificá que sea la etiqueta del rack.'); // 17/12 cartel grande
           return;
         }
         var codArticuloRack = String(fila[0] || '').trim();
         if (codArticuloRack !== String(linea.cod).trim()) {
-          showToast('⚠ Ese rack corresponde al artículo ' + codArticuloRack + ', no a ' + linea.cod + '. Buscá la posición correcta.');
+          _alertaGrande('err', '⛔ UBICACIÓN EQUIVOCADA', 'Ese rack es del artículo <b>' + escHtml(codArticuloRack) + '</b>, no de <b>' + escHtml(linea.cod) + '</b>.<br>Buscá la posición correcta.'); // 17/12 cartel grande
           return;
         }
         if (tipoLimpio === 'PICKING') {
           var _hayReserva = (rows || []).some(function(r){ return String(r[0] || '').trim() === codArticuloRack && /(REPOSICION|RESERVA)$/i.test(String(r[12] || '').trim()); });
-          if (_hayReserva) { showToast('⛔ ' + linea.cod + ' tiene reserva: va a la reserva, no al picking'); return; }
+          if (_hayReserva) { _alertaGrande('err', '⛔ VA A LA RESERVA', '<b>' + escHtml(linea.cod) + '</b> tiene reserva: dejalo en la RESERVA, no en el picking.'); return; } // 17/12 cartel grande
         }
         linea.tipoUbicacion = tipoLimpio;
          linea.codUbi = codigoEsc;
@@ -6426,7 +6435,13 @@ function _checkRespuestaEdicion(rows) {
 }
 // ── FIN EDICIÓN MANUAL ──────────────────────────────────────────────────
 
+// 17/12 (pruebas 5): después de Bajas (aceptar o cancelar) el foco vuelve al campo de escaneo; si no, la lectura siguiente se perdía
 function restarUnidadesControl(i) {
+  try { _restarUnidadesControlInt(i); } finally {
+    setTimeout(function() { var s = document.getElementById('scan-input'); if (s && s.offsetParent) { try { s.focus({ preventScroll: true }); } catch (e) { s.focus(); } } }, 0);
+  }
+}
+function _restarUnidadesControlInt(i) {
   var r = remito[i];
   if (!r) return;
   var totalActual = r.unidadesControladas || 0;
@@ -6437,7 +6452,7 @@ function restarUnidadesControl(i) {
     '¿Cuántas unidades querés dar de baja de "' + r.desc + '"?\n' +
     '(Esta caja trae ' + cantCaja + ' u. — si escaneaste una caja de más, poné ' + cantCaja + ')\n' +
     'Actualmente: ' + totalActual + ' u. controladas.',
-    cantCaja
+    Math.min(cantCaja, totalActual) // 17/12: no sugerir más de lo que hay
   );
   if (input === null) return; // canceló
   var cant = parseInt(input, 10);
@@ -6533,9 +6548,10 @@ function abrirPanelCompletarControl() {
     if (_filtroCodCompletarControl && String(r.cod).trim() !== _filtroCodCompletarControl) return;
     algunaVisible = true;
     var uCtrl      = r.unidadesControladas || 0;
-    var uEsp       = r.cantUnidades || 0;
-    var estadoColor = uCtrl >= uEsp && uCtrl > 0 ? 'var(--c-green)' : uCtrl > 0 ? 'var(--c-amber)' : 'var(--c-red)';
-    var estadoTxt   = uCtrl >= uEsp && uCtrl > 0 ? '✓' : uCtrl + '/' + uEsp;
+    var uEsp       = _uEspBase(r) || r.cantUnidades || 0;
+    // 17/12 (pruebas 8): en UNIDADES y sin esconder lo que sobra (25/24 mostraba solo ✓)
+    var estadoColor = uCtrl === uEsp && uCtrl > 0 ? 'var(--c-green)' : uCtrl > uEsp ? 'var(--c-red)' : uCtrl > 0 ? 'var(--c-amber)' : 'var(--c-red)';
+    var estadoTxt   = uCtrl === uEsp && uCtrl > 0 ? '✓ ' + uCtrl + ' u.' : uCtrl + '/' + uEsp + ' u.' + (uCtrl > uEsp ? ' ⚠ sobran ' + (uCtrl - uEsp) : '');
     var dividido = r.divisiones && r.divisiones.length > 0;
 
     if (!dividido) {
@@ -6605,7 +6621,7 @@ function abrirPanelCompletarControl() {
         '<div style="overflow-x:auto; -webkit-overflow-scrolling:touch;">' +
         '<table class="completar-table" style="min-width:900px;">' +
           '<thead><tr>' +
-            '<th style="width:60px;">Código</th><th style="max-width:120px;min-width:100px;">Descripción</th><th style="text-align:center;width:80px;">Cajas</th>' +
+            '<th style="width:60px;">Código</th><th style="max-width:120px;min-width:100px;">Descripción</th><th style="text-align:center;width:80px;">Unidades</th>' +
             '<th style="width:150px;">Venc. (MM/AAAA)</th><th style="width:90px;">Lote</th><th style="width:120px;">Tipo Fecha</th><th style="width:80px;">Palet</th><th style="width:90px;">Contenedor</th><th style="width:80px;"></th>' +
           '</tr></thead>' +
           '<tbody>' + tbody + '</tbody>' +
@@ -6834,7 +6850,7 @@ function toggleDividirFuera(j) {
     '¿Cuántas unidades querés dar de baja de "' + x.desc + '" (fuera de OC)?\n' +
     '(Esta caja trae ' + cantCaja + ' u. — si escaneaste una caja de más, poné ' + cantCaja + ')\n' +
     'Actualmente: ' + totalActual + ' u. escaneadas.',
-    cantCaja
+    Math.min(cantCaja, totalActual) // 17/12: no sugerir más de lo que hay
   );
   if (input === null) return;
   var cant = parseInt(input, 10);
@@ -7203,6 +7219,10 @@ async function finalizarControl(vencOk, menosOk) {
       return;
     }
   }
+  // 17/12 (Pedro): REP con menos → va en el aviso de "terminó" al que la mandó (no se guarda en hojas)
+  var _faltoRep = _esRepFin ? remito.filter(function(r) { return (r.unidadesControladas || 0) < _uEspBase(r); }).map(function(r) {
+    return String(r.cod || r.desc || '').replace(/[|;]/g, ' ') + ': repuso ' + (r.unidadesControladas || 0) + ' de ' + _uEspBase(r) + ', faltó ' + (_uEspBase(r) - (r.unidadesControladas || 0));
+  }).join('; ') : '';
   // 14/12 (error 16, Pedro): fecha VENCIDA (<12 meses) en la recepción → se graba igual (la mercadería está),
   // pero con cartel rojo que obliga a confirmar. En reposición no se controla fecha.
   if (!remitoDatos.esReposicion && !_esRepFin && vencOk !== true) {
@@ -7405,7 +7425,7 @@ var incompletas = remito.filter(function(r){ return (r.unidadesControladas || 0)
   var filaParaFinalizar = (CURRENT_USER && CURRENT_USER.filaAlerta) || 1;
    clearTimeout(window._finTimer);
   window._busy_finalizarControl = false; // 03/12 (A4): fin exitoso → liberar el freno acá (antes lo liberaba updateMetrics)
-  var _valorFinalizado = 'FINALIZADO|' + nro + '|' + (ocObj.proveedor||'') + '|' + (todoCompleto ? 'completo' : (_fueraPendFin.length > 0 ? 'fuera de OC' : 'con diferencias')) + '|' + Date.now() + '|' + (ocObj.enviadoPor||'');
+  var _valorFinalizado = 'FINALIZADO|' + nro + '|' + (ocObj.proveedor||'') + '|' + (todoCompleto ? 'completo' : (_fueraPendFin.length > 0 ? 'fuera de OC' : 'con diferencias')) + '|' + Date.now() + '|' + (ocObj.enviadoPor||'') + (_faltoRep ? '|' + _faltoRep : '');
   fetch(GAS_URL, {
     method: 'POST', mode: 'no-cors',
     body: JSON.stringify({ accion: 'setAlerta', valor: _valorFinalizado, fila: filaParaFinalizar })
@@ -10012,12 +10032,13 @@ function renderResumenEscaneo(oc) {
       '</div>';
     });
     incompletas.concat(sinEscanear).forEach(function(l) {
-      var falta = (l.cajasEsperadas || 0) - (l.cajasEscaneadas || 0);
-      var col   = (l.cajasEscaneadas || 0) === 0 ? 'var(--c-red)' : 'var(--c-amber)';
+      // 17/12 (Pedro): faltante en UNIDADES, no en cajas
+      var falta = _uEspBase(l) - (l.unidadesControladas || 0);
+      var col   = (l.unidadesControladas || 0) === 0 ? 'var(--c-red)' : 'var(--c-amber)';
       html += '<div style="display:flex; align-items:center; gap:8px; background:var(--c-surface); border-radius:4px; padding:5px 10px; font-size:11px;">' +
         '<span style="font-family:monospace; color:var(--c-text3); min-width:80px; flex-shrink:0;">' + escHtml(l.codigo || l.cod || '—') + '</span>' +
         '<span style="flex:1; color:var(--c-text); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">' + escHtml(l.desc || l.descripcion || '—') + '</span>' +
-        '<span style="color:' + col + '; font-weight:700; white-space:nowrap; flex-shrink:0;">-' + falta + ' caja' + (falta !== 1 ? 's' : '') + '</span>' +
+        '<span style="color:' + col + '; font-weight:700; white-space:nowrap; flex-shrink:0;">Faltan ' + falta + ' u.</span>' +
       '</div>';
     });
     html += '</div>';
@@ -10422,8 +10443,9 @@ function mostrarConfirmEnvioEscaneo(oc) {
                '<div style="font-size:14px;font-weight:600;color:var(--c-text);">' + escHtml(oc.proveedor) + '</div></div>' +
           '<div><div style="font-size:10px;color:var(--c-text3);text-transform:uppercase;letter-spacing:.06em;">Artículos</div>' +
                '<div style="font-size:14px;font-weight:600;color:var(--c-text);">' + lineas.length + ' líneas · ' + totalUnidades + ' uds</div></div>' +
-          '<div><div style="font-size:10px;color:var(--c-text3);text-transform:uppercase;letter-spacing:.06em;">Cajas esperadas</div>' +
-               '<div style="font-size:14px;font-weight:600;color:var(--c-text);">' + totalCajas + ' cajas</div></div>' +
+          '<div><div style="font-size:10px;color:var(--c-text3);text-transform:uppercase;letter-spacing:.06em;">Unidades esperadas</div>' +
+               '<div style="font-size:14px;font-weight:600;color:var(--c-text);">' + totalUnidades + ' u.</div></div>' + // 17/12 (Pedro): en unidades
+
         '</div>' +
       '</div>' +
       (operarios.length > 0
@@ -10757,7 +10779,8 @@ async function _enviarReposicionInterno() {
         });
       });
       if (_vErr.length > 0) {
-        alert('Palet desactualizado. Tocá "Actualizar stock" y reintentá:\n\n' + _vErr.join('\n'));
+        // 17/12 (pruebas 14): cartel grande y claro en vez de "Palet desactualizado"
+        _alertaGrande('err', '⛔ NO HAY TANTO EN EL PALET', _vErr.map(escHtml).join('<br>') + '<br><br>Bajá la cantidad. Si creés que hay más, tocá "Actualizar stock" y probá de nuevo.');
         return;
       }
     }
@@ -10782,6 +10805,7 @@ async function _enviarReposicionInterno() {
         lineaRep.cajasEsperadas          = Math.ceil(cant / upCaja);
         lineaRep.cajasEscaneadas         = 0;
         lineaRep.unidadesControladas     = 0;
+        lineaRep.unidadesSueltas         = 0; // 17/12: no arrastrar sueltas del palet (REP mostraba 13/12)
         lineaRep.unidadesPorCaja     = upCaja;
         lineaRep.cantCaja            = upCaja;
         // Guardar lote/fecha de esta división específica
@@ -10807,6 +10831,7 @@ async function _enviarReposicionInterno() {
       lineaRep.cajasEsperadas          = Math.ceil(cant / upCaja);
       lineaRep.cajasEscaneadas         = 0;
       lineaRep.unidadesControladas     = 0;
+        lineaRep.unidadesSueltas         = 0; // 17/12: no arrastrar sueltas del palet (REP mostraba 13/12)
       lineaRep.unidadesPorCaja     = upCaja;
       lineaRep.cantCaja            = upCaja;
       lineaRep.lote                = linea.lote     || '—';
@@ -12114,7 +12139,8 @@ function _revisarSesionGuardada() {
       '<div class="recover-info-item"><div class="recover-info-label">N° O.C.</div><div class="recover-info-val">' + (d.nro||'—') + '</div></div>' +
       '<div class="recover-info-item"><div class="recover-info-label">Proveedor</div><div class="recover-info-val">' + (d.proveedor||'—') + '</div></div>' +
       '<div class="recover-info-item"><div class="recover-info-label">Artículos</div><div class="recover-info-val">' + s.remito.length + ' líneas</div></div>' +
-      '<div class="recover-info-item"><div class="recover-info-label">Cajas escaneadas</div><div class="recover-info-val">' + (s.registro ? s.registro.length : 0) + ' cajas</div></div>' +
+      // 17/12 (Pedro): en UNIDADES
+      '<div class="recover-info-item"><div class="recover-info-label">Unidades escaneadas</div><div class="recover-info-val">' + (s.remito || []).reduce(function(t, r) { return t + (parseInt(r.unidadesControladas, 10) || 0); }, 0) + ' u.</div></div>' +
       '<div class="recover-info-item"><div class="recover-info-label">Último guardado</div><div class="recover-info-val">' + savedDate + '</div></div>';
     document.getElementById('modal-recover').classList.add('open');
     return true;
@@ -12163,7 +12189,7 @@ function recuperarSesion() {
     if (d.contenedor && d.contenedor!=='—') _setVal('rem-contenedor', d.contenedor);
     if (d.operario && d.operario!=='—') _setVal('rem-operario', d.operario);
     if (d.obs)                        _setVal('rem-obs', d.obs);
-    if (d.operario && d.operario!=='—') {
+    if (d.operario && d.operario!=='—' && d.operario!=='undefined') { // 17/12: no mostrar 'undefined'
       document.getElementById('operario-badge').style.display = 'flex';
       document.getElementById('operario-nombre').textContent = d.operario;
       document.getElementById('scan-remito-info').textContent =
@@ -12460,7 +12486,7 @@ function importarLineasOC() {
 async function syncUsuarios() {
   try {
     var timeoutPromise = new Promise(function(_, reject){ setTimeout(function(){ reject('timeout'); }, 8000); });
-    var rows = await Promise.race([sheetsRead('USUARIOS!A2:F99'), timeoutPromise]);
+    var rows = await Promise.race([sheetsRead('USUARIOS!A2:G99'), timeoutPromise]); // 17/12: + col G PERSONA
     if (rows && rows.length > 0) {
       // 26/11 (cambio 13, H25): fila = fila REAL en USUARIOS (antes se usaba el índice después de filtrar
       // las filas vacías → con una fila en blanco en el medio el latido pisaba la col E de otro usuario)
@@ -12472,8 +12498,12 @@ async function syncUsuarios() {
           var nombre = String(r[0]).trim();
           var rolRaw = String(r[1] || '').trim().toLowerCase();
           // Pedidos (adentro): "Supervisor Pedidos" / "Operario Pedidos" en col B
+          // 17/12 (Pedro): "Supervisor de almacén" = administrativo con menú solo de almacén (soloAlmacen).
+          // Internamente sigue siendo 'administrativo' para que alertas, O.C., REP y ubicaciones anden igual.
+          var soloAlmacen = /supervisor/.test(rolRaw) && /almac/.test(rolRaw);
           var rol = rolRaw === 'admin_compras' ? 'admin_compras'
                   : /pedido/.test(rolRaw)      ? (/supervisor/.test(rolRaw) ? 'supervisor_pedidos' : 'operario_pedidos')
+                  : soloAlmacen                ? 'administrativo'
                   : /admin/.test(rolRaw)       ? 'administrativo'
                   : /buscador/.test(rolRaw)    ? 'buscador'
                   : 'operario';
@@ -12481,7 +12511,9 @@ async function syncUsuarios() {
           var filaAlerta = r[3] ? parseInt(r[3], 10) : null;
           var sesionActiva = r[4] ? String(r[4]).trim() : '';
           var pickingBeta = String(r[5] || '').trim().toUpperCase() === 'SI';
-          return { name: nombre, rol: rol, pin: pin, filaAlerta: filaAlerta, sesionActiva: sesionActiva, pickingBeta: pickingBeta, fila: x.fila };
+          // 17/12: col G = PERSONA (agrupa los perfiles de una persona en el login). Vacía → el nombre del perfil.
+          var persona = String(r[6] || '').trim().toUpperCase() || nombre.toUpperCase();
+          return { name: nombre, rol: rol, pin: pin, filaAlerta: filaAlerta, sesionActiva: sesionActiva, pickingBeta: pickingBeta, fila: x.fila, persona: persona, soloAlmacen: soloAlmacen };
         });
       try { localStorage.setItem('BETA_stockcontrol_users', JSON.stringify(users)); } catch(e) {}
       return users;
@@ -12640,31 +12672,33 @@ function renderRolesGrid() {
     return;
   }
 
-  // Obtener roles únicos presentes en los usuarios
-  var rolesPresentes = [];
+  // 17/12 (Pedro): paso 1 = PERSONAS (col G de USUARIOS). Al tocar el nombre salen sus roles.
+  var personas = [];
   users.forEach(function(u) {
-    var rol = u.rol || 'operario';
-    if (rolesPresentes.indexOf(rol) < 0) rolesPresentes.push(rol);
+    var p = u.persona || String(u.name || '').toUpperCase();
+    if (personas.indexOf(p) < 0) personas.push(p);
   });
+  personas.sort();
+  var sub = document.querySelector('#login-step-rol .login-sub');
+  if (sub) sub.textContent = 'Tocá tu nombre para continuar';
 
-  // Si solo hay 1 rol, saltar directo a usuarios
-  if (rolesPresentes.length === 1) {
-    seleccionarRol(rolesPresentes[0]);
-    return;
-  }
-
-  rolesPresentes.forEach(function(rol) {
-    var cfg   = LOGIN_ROLES_CONFIG[rol] || { label: rol, icon: 'ti-user', color: '#5BBFD6' };
-    var count = users.filter(function(u){ return (u.rol || 'operario') === rol; }).length;
+  personas.forEach(function(p) {
+    var count = users.filter(function(u){ return (u.persona || String(u.name || '').toUpperCase()) === p; }).length;
     var card  = document.createElement('div');
     card.className = 'role-card';
     card.innerHTML =
-      '<div class="role-card-icon" style="background:' + cfg.color + ';"><i class="ti ' + cfg.icon + '"></i></div>' +
-      '<div class="role-card-name">' + escHtml(cfg.label) + '</div>' +
-      '<div class="role-card-count">' + count + ' usuario' + (count !== 1 ? 's' : '') + '</div>';
-    card.addEventListener('click', function(){ seleccionarRol(rol); });
+      '<div class="role-card-icon" style="background:' + userColor(p) + '; font-weight:800; font-size:18px; color:#fff;">' + escHtml(userInitials(p)) + '</div>' +
+      '<div class="role-card-name">' + escHtml(p) + '</div>' +
+      '<div class="role-card-count">' + count + ' rol' + (count !== 1 ? 'es' : '') + '</div>';
+    card.addEventListener('click', function(){ seleccionarRol(p); });
     grid.appendChild(card);
   });
+}
+// 17/12: etiqueta del rol de un perfil (Supervisor de almacén es administrativo con menú de almacén)
+function _labelRolUsuario(u) {
+  if (u && u.soloAlmacen) return 'Supervisor de almacén';
+  var cfg = LOGIN_ROLES_CONFIG[u && u.rol] || null;
+  return cfg ? cfg.label : ((u && u.rol) || 'Operario');
 }
 
 // 16/12 (error 15): al llegar la lista de usuarios, redibujar el paso en el que está el login
@@ -12687,13 +12721,12 @@ function seleccionarRol(rol) {
   // Cambiar de pantalla
   document.getElementById('login-step-rol').style.display     = 'none';
   document.getElementById('login-step-usuario').style.display = 'block';
-  // Mostrar badge del rol elegido
-  var cfg  = LOGIN_ROLES_CONFIG[rol] || { label: rol, icon: 'ti-user', color: '#5BBFD6' };
+  // 17/12: "rol" ahora es la PERSONA elegida; se muestra su nombre y abajo sus roles
   var wrap = document.getElementById('login-rol-badge-wrap');
   if (wrap) wrap.innerHTML =
     '<div class="login-rol-badge">' +
-    '<i class="ti ' + cfg.icon + '" style="color:' + cfg.color + ';"></i>' +
-    escHtml(cfg.label) +
+    '<i class="ti ti-user" style="color:' + userColor(rol) + ';"></i>' +
+    escHtml(rol) + ' · elegí con qué rol entrás' +
     '</div>';
   // Resetear PIN
   var pinWrap = document.getElementById('login-pin-wrap');
@@ -12717,8 +12750,9 @@ function volverARoles() {
 function renderLoginGrid() {
   var users = loadUsers();
   // Filtrar por rol seleccionado
+  // 17/12: filtrar por PERSONA (col G)
   var filtrados = _loginRolSeleccionado
-    ? users.filter(function(u){ return (u.rol || 'operario') === _loginRolSeleccionado; })
+    ? users.filter(function(u){ return (u.persona || String(u.name || '').toUpperCase()) === _loginRolSeleccionado; })
     : users;
 
   var grid = document.getElementById('login-user-grid');
@@ -12734,10 +12768,12 @@ function renderLoginGrid() {
   filtrados.forEach(function(u) {
     var card = document.createElement('div');
     card.className = 'user-card' + (CURRENT_USER && CURRENT_USER.name === u.name ? ' selected' : '');
+    // 17/12: lo grande es el ROL; abajo, chico, el nombre del perfil
+    var _cfgU = (u.soloAlmacen ? { icon: 'ti-building-warehouse', color: '#0EA5E9' } : LOGIN_ROLES_CONFIG[u.rol]) || { icon: 'ti-user', color: '#5BBFD6' };
     card.innerHTML =
-      '<div class="user-card-avatar" style="background:' + userColor(u.name) + ';">' + userInitials(u.name) + '</div>' +
-      '<div class="user-card-name">' + escHtml(u.name) + '</div>' +
-      '<div class="user-card-role">' + (LOGIN_ROLES_CONFIG[u.rol] ? LOGIN_ROLES_CONFIG[u.rol].label : (u.rol || 'Operario')) + '</div>';
+      '<div class="user-card-avatar" style="background:' + _cfgU.color + ';"><i class="ti ' + _cfgU.icon + '"></i></div>' +
+      '<div class="user-card-name">' + escHtml(_labelRolUsuario(u)) + '</div>' +
+      '<div class="user-card-role">' + escHtml(u.name) + '</div>';
     card.addEventListener('click', function() {
       grid.querySelectorAll('.user-card').forEach(function(c){ c.classList.remove('selected'); });
       card.classList.add('selected');
@@ -12759,6 +12795,8 @@ function renderLoginGrid() {
     card._selectedUser = u;
     grid.appendChild(card);
   });
+  // 17/12: si la persona tiene un solo rol, queda elegido y pide el PIN directo
+  if (filtrados.length === 1) { var _uno = grid.querySelector('.user-card'); if (_uno) _uno.click(); }
 }
 
 function loginAgregarUsuario() {
@@ -12836,7 +12874,9 @@ function _completarLogin(selected) {
     color: userColor(selected.name),
     initials: userInitials(selected.name),
     filaAlerta: _esRolPedidos(selected.rol) ? null : (selected.filaAlerta || 1),
-    pickingBeta: selected.pickingBeta === true
+    pickingBeta: selected.pickingBeta === true,
+    soloAlmacen: selected.soloAlmacen === true, // 17/12: Supervisor de almacén
+    persona: selected.persona || ''
   };
 
   // Limpiar estado de la sesión anterior al cambiar de usuario
@@ -12896,10 +12936,14 @@ function aplicarRol(rol) {
   var esOperario     = rol === 'operario';
   var esBuscador     = rol === 'buscador';
   var esAdminCompras = rol === 'admin_compras';
+  // 17/12 (pruebas 11): al cambiar de usuario, sacar las tarjetas "Solicitud de edición" del anterior (un buscador podía tocar Aprobar)
+  try { document.querySelectorAll('[id^="notif-edicion-"]').forEach(function(n) { n.remove(); }); _solicitudesEdicionVistas = {}; } catch (eNe) {}
 
   // Resetear todo primero — ocultar todo
   var navScanner = document.getElementById('nav-scanner');
   if (navScanner) navScanner.style.display = 'none';
+  // 17/12: el botón "Pedido" de Nueva O.C. vuelve a verse salvo para Supervisor de almacén (abajo)
+  var _btnModoPed = document.getElementById('modo-btn-pedido'); if (_btnModoPed) _btnModoPed.style.display = '';
   ['nav-remito','nav-ordenes','nav-reporte-compras','nav-registro','nav-basedatos','nav-stock-consulta','nav-buscador-palets','nav-stock-ubicacion','nav-usuarios','nav-ped-reporte','nav-ped-control','nav-ped-escaneo','nav-mis-pedidos','nav-control-ubic'].forEach(function(id) {
     var el = document.getElementById(id);
     if (el) el.style.display = 'none';
@@ -12943,6 +12987,17 @@ function aplicarRol(rol) {
     });
     adaptarFormularioRol('admin_compras');
     updateBadgeReporteCompras();
+    switchPanel('remito');
+  } else if (CURRENT_USER && CURRENT_USER.soloAlmacen) {
+    // 17/12 (Pedro): SUPERVISOR DE ALMACÉN — Nueva O.C. (sin Pedido), Reporte O.C., Stock por Ubicación
+    // (mandar a controlar) y Buscador de productos. Nada de pedidos.
+    ['nav-remito','nav-ordenes','nav-stock-ubicacion','nav-buscador-palets'].forEach(function(id) {
+      var el = document.getElementById(id);
+      if (el) el.style.display = '';
+    });
+    if (_btnModoPed) _btnModoPed.style.display = 'none';
+    try { if (typeof _modoCarga !== 'undefined' && _modoCarga === 'pedido') setModoCarga('palet'); } catch (eMc) {}
+    adaptarFormularioRol('administrativo');
     switchPanel('remito');
   } else {
     // Administrativo — ve todo incluyendo Stock Consulta y Buscador de Palets
@@ -14296,7 +14351,7 @@ function importarSesionJSON(input) {
       if (d.operario && d.operario!=='-')   _setVal('rem-operario', d.operario);
       if (d.obs)                            _setVal('rem-obs', d.obs);
 
-      if (d.operario && d.operario!=='-') {
+      if (d.operario && d.operario!=='-' && d.operario!=='undefined') { // 17/12: no mostrar 'undefined'
         document.getElementById('operario-badge').style.display = 'flex';
         document.getElementById('operario-nombre').textContent  = d.operario;
         document.getElementById('scan-remito-info').textContent =
@@ -14451,7 +14506,7 @@ function _checkFinalizadoOC() {
       if (vistas.indexOf(val) >= 0) return; // ya se mostró este popup
       vistas.push(val);
       sessionStorage.setItem('_alv_fin', JSON.stringify(vistas));
-      _colaFinalizados.push({ nro: nro, prov: prov, estado: estado });
+      _colaFinalizados.push({ nro: nro, prov: prov, estado: estado, falto: partes[6] || '' });
     });
     if (!document.getElementById('modal-alerta-finalizado').classList.contains('open')) _mostrarAlertaFinalizado();
   }).catch(function(){}).finally(function(){ _busy_checkFinalizadoOC = false; });
@@ -14466,6 +14521,11 @@ function _mostrarAlertaFinalizado() {
   document.getElementById('alerta-finalizado-prov').textContent   = a.prov || '';
   document.getElementById('alerta-finalizado-estado').textContent = a.estado === 'completo' ? '✅ Completada sin diferencias' : (a.estado === 'fuera de OC' ? '⚠ Controlada: tiene productos fuera de O.C. para Agregar o Quitar' : '⚠ Guardada con diferencias');
   document.getElementById('alerta-finalizado-estado').style.color = a.estado === 'completo' ? 'var(--c-green)' : 'var(--c-amber)';
+  // 17/12 (Pedro): REP terminada con menos de lo pedido
+  if (a.falto) {
+    document.getElementById('alerta-finalizado-estado').textContent = '⚠ REPUSO MENOS DE LO PEDIDO — ' + a.falto.split('; ').join(' · ');
+    document.getElementById('alerta-finalizado-estado').style.color = 'var(--c-red)';
+  }
   document.getElementById('btn-alerta-finalizado').textContent = _colaFinalizados.length > 0 ? 'Siguiente (faltan ' + _colaFinalizados.length + ')' : 'Ver en Reporte';
   document.getElementById('modal-alerta-finalizado').classList.add('open');
 }
@@ -14572,8 +14632,9 @@ function _checkAlertaEscaneo(_rowsPreload) {
     document.getElementById('alerta-escaneo-titulo').textContent = nro ? 'O.C. #' + nro + ' lista' : 'O.C. lista para escanear';
     document.getElementById('alerta-escaneo-proveedor').textContent = prov && prov !== '\u2014' ? prov : '';
     var lineas = pendiente.lineas ? pendiente.lineas.length : 0;
-    var cajas  = pendiente.lineas ? pendiente.lineas.reduce(function(s,l){ return s+(l.cajasEsperadas||0);},0) : 0;
-    document.getElementById('alerta-escaneo-detalle').textContent = lineas + ' artículo' + (lineas!==1?'s':'') + ' · ' + cajas + ' caja' + (cajas!==1?'s':'') + ' esperada' + (cajas!==1?'s':'');
+    // 17/12 (Pedro): en UNIDADES (las cajas del cartel del palet no siempre coinciden)
+    var unid   = pendiente.lineas ? pendiente.lineas.reduce(function(s,l){ return s+(parseInt(l.cantUnidades,10)||0);},0) : 0;
+    document.getElementById('alerta-escaneo-detalle').textContent = lineas + ' artículo' + (lineas!==1?'s':'') + ' · ' + unid + ' unidades esperadas';
     document.getElementById('modal-alerta-escaneo').classList.add('open');
   }).catch(function(){}).finally(function(){ _busy_checkAlertaEscaneo = false; });
 }
