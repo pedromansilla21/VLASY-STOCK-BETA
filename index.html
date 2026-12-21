@@ -6337,11 +6337,39 @@ function mostrarPanelConfirmacionRack(ocObj) {
 var _edicionManualPendiente = null; // { idx, cod, filaAlerta }
 var _edicionManualAprobada  = false;
 
+// 21/12 (chequeo 18/12, propuesta 1): en una REP no se puede tipear la cantidad sin haber
+// escaneado al menos 1 caja/unidad de esa línea (REP tipeadas sin escanear: 3.150 u., p441).
+function _esRepActual() {
+  return !!(remitoDatos && (remitoDatos.esReposicion || String(remitoDatos.nro || '').indexOf('REP-') === 0));
+}
+function _lineaTieneEscaneoReal(idx) {
+  var r = remito[idx];
+  if (!r) return false;
+  if ((r.cajasEscaneadas || 0) > 0) return true;
+  return (registro || []).some(function(reg) {
+    if (!reg || reg.correccion) return false;
+    if (['EDICION', 'AJUSTE', '—', '', undefined, null].indexOf(reg.cb) !== -1) return false;
+    if (reg.idxLinea !== undefined && reg.idxLinea !== -1) return reg.idxLinea === idx;
+    return String(reg.cod) === String(r.cod);
+  });
+}
+function _frenoRepSinEscaneo(idx) {
+  if (!_esRepActual() || _lineaTieneEscaneoReal(idx)) return false;
+  var r = remito[idx] || {};
+  _alertaGrande('err', 'PRIMERO ESCANEÁ',
+    'En una reposición no se puede escribir la cantidad sin escanear.<br><br>' +
+    '<b>' + (r.cod || '') + '</b> ' + (r.desc || '') + '<br><br>' +
+    'Escaneá <b>al menos 1 caja</b> de esta línea y después, si hace falta, pedí la edición.<br>' +
+    '<span style="font-size:14px; color:var(--c-text2);">Si no tiene código de barras, avisale al supervisor.</span>');
+  return true;
+}
+
 function solicitarEdicionManual(idx) {
   if (!CURRENT_USER || !CURRENT_USER.filaAlerta) { showToast('⚠ Tu usuario no tiene fila de alerta asignada'); return; }
   if (_edicionManualPendiente) { showToast('⚠ Ya hay una solicitud pendiente. Esperá la respuesta del supervisor.'); return; }
   var r = remito[idx];
   if (!r) return;
+  if (_frenoRepSinEscaneo(idx)) return;
   var ocId = remitoDatos ? (remitoDatos.id || '') : '';
   var fila = CURRENT_USER.filaAlerta;
   fetch(GAS_URL, {
@@ -6361,6 +6389,7 @@ function confirmarEdicionManual(idx) {
   if (isNaN(val) || val < 0) { showToast('⚠ Ingresá una cantidad válida'); return; }
   var r = remito[idx];
   if (!r) return;
+  if (_frenoRepSinEscaneo(idx)) return; // 21/12: también acá por si la aprobación llegó antes del cambio
   var _antesEd = r.unidadesControladas || 0;
   r.unidadesControladas = val;
   // Dejar la diferencia en el registro para que ESCANEOS dé lo real
