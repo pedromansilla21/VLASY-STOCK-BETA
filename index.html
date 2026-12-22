@@ -6135,8 +6135,11 @@ async function _checkPendingRack() {
 
 function mostrarPanelConfirmacionRack(ocObj) {
   // Preparar líneas a confirmar (solo las que tienen unidades)
+  // 21/12 (errores lógica 2): lo que REALMENTE salió del palet. Antes, con 0 escaneado ("había menos")
+  // tomaba lo pedido (0 || cantUnidades) y obligaba a ubicar unidades que el palet no descontó.
+  function _uRealRack(l) { return (typeof l.unidadesControladas === 'number') ? l.unidadesControladas : (parseInt(l.unidadesControladas, 10) || 0); }
   var lineasPendientes = (ocObj.lineas || []).filter(function(l) {
-    return (l.unidadesControladas || l.cantUnidades || 0) > 0;
+    return _uRealRack(l) > 0;
   }).map(function(l) {
     var artDb = (db || []).find(function(a){ return String(a.cod).trim() === String(l.cod).trim(); }) || {};
     return {
@@ -6144,13 +6147,13 @@ function mostrarPanelConfirmacionRack(ocObj) {
       desc:         l.desc || artDb.desc || l.cod,
       categoria:    l.categoria || artDb.categoria || '—',
       marca:        l.marca || artDb.marca || '—',
-      cant:         l.unidadesControladas || l.cantUnidades || 0,
+      cant:         _uRealRack(l),
       fecha:        l.fechaLote || '—',
       lote:         l.lote || '—',
       tipoUbicacion: null,  // se asigna al escanear el rack
       // 03/12: SIEMPRE en UNIDADES (las unidades por caja varían según el artículo). EAN = 1 u., DUN = unidades de la caja.
       cajasConfirmadas: 0,
-      cajasEsperadas: (l.unidadesControladas || l.cantUnidades || 0),
+      cajasEsperadas: _uRealRack(l),
       upc: (parseInt(l.unidadesPorCaja || l.cantCaja || 0, 10) || parseInt(artDb.cantCaja, 10) || 1)
     };
   });
@@ -6392,6 +6395,11 @@ function confirmarEdicionManual(idx) {
   if (_frenoRepSinEscaneo(idx)) return; // 21/12: también acá por si la aprobación llegó antes del cambio
   var _antesEd = r.unidadesControladas || 0;
   r.unidadesControladas = val;
+  // 21/12 (errores lógica 1): cajas/sueltas acordes al número editado (como Bajas); si no,
+  // el próximo escaneo recalculaba cajas × u./caja y borraba lo editado sin aviso (540 → 36)
+  var _ccEd = r.cantCaja || 1;
+  r.cajasEscaneadas = Math.floor(val / _ccEd);
+  r.unidadesSueltas = val % _ccEd;
   // Dejar la diferencia en el registro para que ESCANEOS dé lo real
   // (antes quedaba solo lo escaneado: P52 755 = 1 en vez de 540)
   if (val !== _antesEd) {
@@ -7454,7 +7462,7 @@ var incompletas = remito.filter(function(r){ return (r.unidadesControladas || 0)
   var filaParaFinalizar = (CURRENT_USER && CURRENT_USER.filaAlerta) || 1;
    clearTimeout(window._finTimer);
   window._busy_finalizarControl = false; // 03/12 (A4): fin exitoso → liberar el freno acá (antes lo liberaba updateMetrics)
-  var _valorFinalizado = 'FINALIZADO|' + nro + '|' + (ocObj.proveedor||'') + '|' + (todoCompleto ? 'completo' : (_fueraPendFin.length > 0 ? 'fuera de OC' : 'con diferencias')) + '|' + Date.now() + '|' + (ocObj.enviadoPor||'') + (_faltoRep ? '|' + _faltoRep : '');
+  var _valorFinalizado = 'FINALIZADO|' + nro + '|' + (ocObj.proveedor||'') + '|' + (todoCompleto ? 'completo' : (_fueraPendFin.length > 0 ? 'fuera de OC' : 'con diferencias')) + '|' + Date.now() + '|' + (ocObj.enviadoPor||'') + '|' + (_faltoRep || '') + '|' + (ocObj.id || ''); // 21/12 (errores lógica 3): campo 8 = id de la O.C.
   fetch(GAS_URL, {
     method: 'POST', mode: 'no-cors',
     body: JSON.stringify({ accion: 'setAlerta', valor: _valorFinalizado, fila: filaParaFinalizar })
@@ -8295,11 +8303,19 @@ function borrarCorreccion(idx, codArt) {
 
 function borrarEscaneo(idx, codArt) {
   if (!confirm('¿Eliminar este escaneo? Se va a descontar una caja del artículo correspondiente.')) return;
+  var _regB = registro[idx];
   registro.splice(idx, 1);
-  var linea = remito.find(function(r){ return r.cod === codArt; });
-  if (linea && linea.cajasEscaneadas > 0) {
-    linea.cajasEscaneadas -= 1;
-    linea.unidadesControladas = linea.cajasEscaneadas * linea.cantCaja;
+  // 21/12 (errores lógica 1): la línea de ESE escaneo (mismo código en 2 lotes) y restar solo lo que
+  // sumó ese escaneo (1 u. si fue EAN), sin borrar sueltas ni una edición manual aprobada
+  var linea = (_regB && _regB.idxLinea >= 0 && remito[_regB.idxLinea] && remito[_regB.idxLinea].cod === codArt)
+    ? remito[_regB.idxLinea] : remito.find(function(r){ return r.cod === codArt; });
+  if (linea && (linea.unidadesControladas || 0) > 0) {
+    var _ccB = linea.cantCaja || 1;
+    var _uB = (_regB && _regB.unidades) ? _regB.unidades : _ccB;
+    var _totB = Math.max(0, (linea.unidadesControladas || 0) - _uB);
+    linea.cajasEscaneadas = Math.floor(_totB / _ccB);
+    linea.unidadesSueltas = _totB % _ccB;
+    linea.unidadesControladas = _totB;
   }
   renderRegistro();
   renderTablaRemito();
@@ -11429,7 +11445,9 @@ var clasTieneArchivo = false;
 async function _editarConStockFresco(ocId) {
   var oc = loadOrdenes().find(function(o){ return o.id === ocId; });
   // 30/11 fix C93: O.C. finalizada → editar sobre la versión fresca de la hoja (+1 lectura por clic)
-  if (oc && oc.estadoManual === 'finalizado') {
+  // 21/12 (errores lógica 4): SIEMPRE (también en curso): la copia de esta PC puede ser vieja
+  // (el operario escaneó o finalizó) y al guardar pisaba lo del operario.
+  if (oc) {
     if (!(await _ordenesFrescasC93())) return;
     oc = loadOrdenes().find(function(o){ return o.id === ocId; });
   }
@@ -11442,6 +11460,11 @@ async function _editarConStockFresco(ocId) {
 }
 function abrirModalClasificar(ocId) {
   clasOcIdEditar   = ocId;
+  // 21/12 (errores lógica 4): foto de la O.C. al abrir, para no guardar encima si cambió mientras tanto
+  window._clasChequeoFresco = null;
+  window._clasHojaOrig = (ocId && _ordenesEnHoja) ? (_ordenesEnHoja[ocId] || null) : null;
+  window._clasSavedAtOrig = '';
+  if (ocId) { var _ocF = loadOrdenes().find(function(o){ return o.id === ocId; }); window._clasSavedAtOrig = _ocF ? (_ocF.savedAt || '') : ''; }
   clasTieneArchivo = false;
   clasArchivoData  = [];
   clasArchivoHdrs  = [];
@@ -11799,6 +11822,37 @@ function guardarClasificacion() {
 
   if (!nroOC && !proveedor) {
     showAlert(al, 'warn', 'Ingresá al menos el N° de O.C. o el proveedor.');
+    return;
+  }
+
+  // 21/12 (errores lógica 4): antes de guardar una edición, releer la hoja. Si la O.C. cambió desde que
+  // se abrió Editar (el operario escaneó/finalizó, otra PC la editó), NO guardar: pisaría lo nuevo.
+  var _chkF = window._clasChequeoFresco; // vale 30 s (si un guardado se frena por otra validación, el siguiente vuelve a releer)
+  if (clasOcIdEditar && !(_chkF && _chkF.id === clasOcIdEditar && Date.now() - _chkF.t < 30000)) {
+    if (window._clasLeyendo) return;
+    window._clasLeyendo = true;
+    showAlert(al, 'info', 'Revisando que nadie la haya cambiado…');
+    var _idChk = clasOcIdEditar;
+    _ordenesFrescasC93().then(function(okF) {
+      window._clasLeyendo = false;
+      if (!okF) { showAlert(al, 'err', 'No se pudo leer la hoja. No se guardó; probá de nuevo.'); return; }
+      var _ahoraHoja = _ordenesEnHoja ? (_ordenesEnHoja[_idChk] || null) : null;
+      var _ocAhora = loadOrdenes().find(function(o){ return o.id === _idChk; });
+      var _cambio = (window._clasHojaOrig !== null && _ahoraHoja !== window._clasHojaOrig) ||
+                    (_ocAhora && (_ocAhora.savedAt || '') !== (window._clasSavedAtOrig || ''));
+      if (_cambio) {
+        var _est = _ocAhora ? (_ocAhora.estadoManual || '') : '';
+        showAlert(al, 'err', 'La O.C. cambió mientras la editabas. No se guardó.');
+        _alertaGrande('err', '⛔ NO SE GUARDÓ',
+          'Esta O.C. <b>cambió mientras la editabas</b>' + (_est ? ' (ahora: <b>' + escHtml(_est) + '</b>)' : '') + '.<br><br>' +
+          'Si guardaba, se perdía lo que hizo el operario.<br>Cerrá, volvé a abrir <b>Editar</b> y hacé el cambio de nuevo.');
+        return;
+      }
+      window._clasChequeoFresco = { id: _idChk, t: Date.now() };
+      // la hoja ya es la de ahora: si se vuelve a guardar después, comparar contra esta
+      window._clasHojaOrig = _ahoraHoja; window._clasSavedAtOrig = _ocAhora ? (_ocAhora.savedAt || '') : '';
+      guardarClasificacion();
+    });
     return;
   }
 
@@ -14499,7 +14553,16 @@ function _checkFinalizadoOC() {
       // Actualizar estadoManual de la OC en la lista local siempre que
       // se detecte FINALIZADO — independientemente del rol.
       var ordenes = loadOrdenes();
-      var ocMatch = ordenes.find(function(o){ return String(o.nro) === String(nro) && (o.proveedor||'') === prov; });
+      // 21/12 (errores lógica 3): buscar por id (campo 8). Por N°+proveedor solo si hay UNA sola
+      // sin finalizar: con 2 REP del mismo palet o O.C. "(sin número)" marcaba finalizada la equivocada.
+      var _idFin = String(partes[7] || '').trim();
+      var ocMatch = null;
+      if (_idFin) {
+        ocMatch = ordenes.find(function(o){ return o && o.id === _idFin; }) || null;
+      } else {
+        var _candFin = ordenes.filter(function(o){ return o && String(o.nro) === String(nro) && (o.proveedor||'') === prov && o.estadoManual !== 'finalizado'; });
+        ocMatch = _candFin.length === 1 ? _candFin[0] : null;
+      }
       if (ocMatch && ocMatch.estadoManual !== 'finalizado') {
         ocMatch.estadoManual = 'finalizado';
         // 30/11 fix C93: NO volver a grabar en ORDENES (saveOrdenes) la copia local de esta PC:
