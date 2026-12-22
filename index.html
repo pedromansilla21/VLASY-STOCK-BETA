@@ -5609,18 +5609,28 @@ async function cuCargar() {
     _cuMsg('No se pudo leer: ' + escHtml(e.message), true);
     return;
   }
-  _cuBadge(_cu.lista.length);
+  _cuBadge(_cu.lista.length, _cu.lista);
   _cuRender();
 }
-function _cuBadge(n) {
+function _cuBadge(n, lista) {
   var b = document.getElementById('badge-control-ubic');
   if (b) { b.textContent = n; b.style.display = n ? '' : 'none'; }
+  // 22/12: los controles de ubicación también van a "Mis tareas"
+  window._cuMtLista = lista || [];
+  window._cuMtUser = (CURRENT_USER && CURRENT_USER.name) || '';
+  try { if (typeof _mtUI === 'function') _mtUI(); } catch (e) {}
+}
+async function _cuLeerParaMt() {
+  try {
+    var l = (await _prGet('accion=controlesUbic&usuario=' + encodeURIComponent((CURRENT_USER && CURRENT_USER.name) || ''))).controles || [];
+    _cuBadge(l.length, l);
+  } catch (e) {}
 }
 // Desde "Revisar alertas": avisa si tiene ubicaciones para controlar
 async function cuAviso() {
   try {
     var l = (await _prGet('accion=controlesUbic&usuario=' + encodeURIComponent((CURRENT_USER && CURRENT_USER.name) || ''))).controles || [];
-    _cuBadge(l.length);
+    _cuBadge(l.length, l);
     if (l.length) showToast('🔎 Tenés ' + l.length + ' ubicación(es) para controlar (menú "Controlar ubicaciones")');
   } catch (e) {}
 }
@@ -7117,6 +7127,45 @@ function _ajustarRegistroReposicion() {
   });
 }
 
+// 22/12 (caso P92): ¿la tarea fue eliminada? Mira la lista de eliminados (col D de ORDENES, 1 lectura al finalizar)
+// y la de esta tablet. En una REP también mira la O.C./palet madre (REP_<idMadre>_<hora>).
+// Devuelve 'tarea', 'madre' o '' (sin señal / no se pudo leer → '' y sigue como siempre).
+async function _tareaFueEliminada(id) {
+  id = String(id || '').trim();
+  if (!id) return '';
+  var madre = '';
+  var mm = id.match(/^REP_(.+)_\d{10,}$/);
+  if (mm) madre = mm[1];
+  var elim = [];
+  try { elim = JSON.parse(localStorage.getItem('BETA_oc_eliminadas') || '[]'); } catch (e) {}
+  try {
+    var col = await sheetsRead('ORDENES!D2:D');
+    (col || []).forEach(function(r) { var v = r && r[0] ? String(r[0]).trim() : ''; if (v) elim.push(v); });
+  } catch (e) {}
+  if (elim.indexOf(id) >= 0) return 'tarea';
+  if (madre && elim.indexOf(madre) >= 0) return 'madre';
+  return '';
+}
+// Saca de la tablet una tarea eliminada: no manda nada a la hoja ni descuenta.
+function _descartarTareaEliminada() {
+  var id = remitoDatos && remitoDatos.ocId;
+  remito = []; registro = []; itemsFueraOC = []; remitoDatos = {};
+  _registroSincronizadoHasta = 0;
+  renderTablaRemito(); renderTablaControl(); renderRegistro(); renderItemsFueraOC(); updateMetrics();
+  var infoEl = document.getElementById('scan-remito-info');
+  if (infoEl) infoEl.textContent = 'Sin remito activo';
+  var _ipe = document.getElementById('info-palet-escaneo'); if (_ipe) _ipe.style.display = 'none';
+  clearSession();
+  localStorage.removeItem('BETA_oc_en_escaneo');
+  if (id) {
+    _liberarAlertaDeOC(id);
+    try { if (typeof _mtQuitar === 'function' && _mtCola.some(function(x) { return x.id === id; })) _mtQuitar(id, ''); } catch (e) {}
+    if (typeof _mtEnCursoId !== 'undefined' && _mtEnCursoId === id) _mtEnCursoId = '';
+  }
+  try { if (typeof _mtUI === 'function') _mtUI(); } catch (e) {}
+  showToast('Tarea sacada de la tablet. No se descontó nada.');
+}
+
 async function finalizarControl(vencOk, menosOk) {
   if (window._busy_finalizarControl) return;
   window._busy_finalizarControl = true;
@@ -7128,6 +7177,17 @@ async function finalizarControl(vencOk, menosOk) {
     }
   }, 60000);
   if (remito.length === 0) { showToast('No hay remito activo para finalizar'); window._busy_finalizarControl = false; return; }
+
+  // 22/12 (caso P92): si la tarea, o el palet/O.C. de donde sale la REP, ya fue ELIMINADO, no se finaliza.
+  var _elimFin = await _tareaFueEliminada(remitoDatos && remitoDatos.ocId);
+  if (_elimFin) {
+    clearTimeout(window._finTimer);
+    window._busy_finalizarControl = false;
+    _alertaGrande('err', '⛔ ESTA TAREA FUE ELIMINADA',
+      'El supervisor eliminó ' + (_elimFin === 'madre' ? 'el palet / la O.C. de esta reposición' : 'esta tarea') + '.<br><br><b>No se descontó nada.</b> Avisá al supervisor.',
+      [{ t: 'Sacarla de la tablet (no descuenta nada)', f: '_descartarTareaEliminada()' }, { t: 'Dejarla y avisar', f: '' }]);
+    return;
+  }
 
   // Leer fecha, lote, palet de la tabla de completar control (si se usó)
   _commitCompletarControlValues();
@@ -14947,6 +15007,13 @@ function _mtAbrirSiguiente() {
   m.style.display = 'flex';
 }
 
+// 22/12: total de "Mis tareas" = O.C./REP + cada RESERVA→PICKING + cada ubicación para controlar
+function _cuMtMia() { return (window._cuMtUser && CURRENT_USER && window._cuMtUser === CURRENT_USER.name) ? (window._cuMtLista || []) : []; }
+function _mtTotal() {
+  var tr = 0; try { tr = _mtTareasTR().length; } catch (e) {}
+  return _mtCola.length + tr + _cuMtMia().length;
+}
+
 function _mtAbrirLista(leer) {
   if (!_mtEsOperario()) return;
   var m = _mtModal();
@@ -14965,9 +15032,16 @@ function _mtAbrirLista(leer) {
   if (_trM.length) filas += '<div style="border:2px solid #d97706;border-radius:12px;padding:14px;margin-bottom:12px;text-align:left;">' +
       '<div style="font-size:18px;font-weight:800;">' + (_mtCola.length + 1) + '. 🔁 RESERVA → PICKING</div>' +
       _trM.map(function(r) { return '<div style="font-size:16px;margin:4px 0;">' + _mtEsc(r[2]) + ' · lote ' + _mtEsc(r[3]) + ' · <b>' + _mtEsc(r[5]) + ' u.</b></div>'; }).join('') +
-      '<button style="' + _mtBtnGrande + 'background:#d97706;color:#fff;" onclick="_verTareas()">▶ IR A HACERLA</button>' +
+      '<button style="' + _mtBtnGrande + 'background:#d97706;color:#fff;" onclick="_verTareas()">▶ IR A REPONER</button>' +
     '</div>';
-  var _totMt = _mtCola.length + (_trM.length ? 1 : 0);
+  // 22/12: controles de ubicación (antes solo salía un aviso y el número en el menú)
+  var _cuM = _cuMtMia();
+  if (_cuM.length) filas += '<div style="border:2px solid #7c3aed;border-radius:12px;padding:14px;margin-bottom:12px;text-align:left;">' +
+      '<div style="font-size:18px;font-weight:800;">' + (_mtCola.length + (_trM.length ? 1 : 0) + 1) + '. 🔎 CONTROLAR UBICACIONES (' + _cuM.length + ')</div>' +
+      _cuM.map(function(u) { return '<div style="font-size:16px;margin:4px 0;">📍 <b>' + _mtEsc(u.ubic) + '</b> · ' + _mtEsc(u.cod) + ' ' + _mtEsc(u.desc || '') + (u.por ? ' · ' + _mtEsc(u.por) : '') + '</div>'; }).join('') +
+      '<button style="' + _mtBtnGrande + 'background:#7c3aed;color:#fff;" onclick="_mtCerrarModal();switchPanel(\'control-ubic\')">▶ IR A CONTROLAR</button>' +
+    '</div>';
+  var _totMt = _mtTotal();
   m.innerHTML =
     '<div style="background:var(--c-surface,#fff);color:var(--c-text,#111);border-radius:14px;padding:22px 18px;max-width:520px;width:100%;max-height:92vh;overflow-y:auto;box-shadow:0 8px 32px rgba(0,0,0,0.4);">' +
       '<div style="font-size:24px;font-weight:800;margin-bottom:14px;text-align:center;">📋 Mis tareas (' + _totMt + ')</div>' +
@@ -14977,7 +15051,7 @@ function _mtAbrirLista(leer) {
     '</div>';
   m.style.display = 'flex';
   if (leer) {
-    _mtLeerFila().then(function() {
+    Promise.all([_mtLeerFila(), _cuLeerParaMt()]).then(function() {
       var mm = document.getElementById('mt-modal');
       if (document.getElementById('mt-leyendo') && mm && mm.style.display !== 'none') _mtAbrirLista(false);
     }).catch(function() {
@@ -15074,7 +15148,7 @@ function _mtUI() {
       rev.insertAdjacentElement('afterend', b);
     }
   }
-  if (b) { b.style.display = es ? '' : 'none'; b.textContent = '📋 Mis tareas (' + (es ? _mtCola.length + (_mtTareasTR().length ? 1 : 0) : 0) + ')'; }
+  if (b) { b.style.display = es ? '' : 'none'; b.textContent = '📋 Mis tareas (' + (es ? _mtTotal() : 0) + ')'; }
   var d = document.getElementById('mt-btn-devolver');
   if (!d) {
     var row = document.querySelector('#panel-scanner .btn-row');
