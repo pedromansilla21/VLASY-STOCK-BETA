@@ -15184,12 +15184,18 @@ function _mtUI() {
 
 // ── 03/12 Supervisor: "Tareas operarios" (menú Sistema). Solapas solo de operarios CON tareas. 1 lectura al abrir. ──
 function _mtEsSupervisor() { return !!(MULTITAREA_ON && CURRENT_USER && CURRENT_USER.rol === 'administrativo'); }
-var _mtSupDatos = null, _mtSupSel = '';
+var _mtSupDatos = null, _mtSupSel = '', _mtSupSinCtrl = false;
 function _mtVerOperarios() {
   if (!_mtEsSupervisor()) return;
   _mtSupDatos = null;
   _mtSupDibujar('Leyendo...');
-  sheetsRead('ALERTAS!A1:E10').then(function(rows) {
+  // 23/12: también los controles de ubicación pendientes (1 lectura más, solo al abrir / Actualizar)
+  _mtSupSinCtrl = false;
+  Promise.all([
+    sheetsRead('ALERTAS!A1:E10'),
+    _prGet('accion=controlesUbic').then(function(d) { return (d && d.controles) || []; }).catch(function() { _mtSupSinCtrl = true; return []; })
+  ]).then(function(_res) {
+    var rows = _res[0], ctrls = _res[1];
     var ords = []; try { ords = loadOrdenes() || []; } catch (e) {}
     var nomDe = function(id, nro) { var o = ords.find(function(x) { return x.id === id; }); if (o) return (o.palet && o.palet !== '—') ? 'Palet ' + o.palet : 'O.C. ' + (o.nro || ''); return nro ? 'O.C. ' + nro : id; };
     var ops = (loadUsers() || []).filter(function(u) { return u.rol === 'operario' && u.filaAlerta; })
@@ -15206,6 +15212,12 @@ function _mtVerOperarios() {
         tareas.push({ est: t.tipo === 'REP' ? '🔁 REP' : '📦 Control', txt: _mtNombreTxt(t), hora: _mtHora(t), de: t.de || '', id: t.id, fila: u.filaAlerta, esRep: t.tipo === 'REP' });
       });
       if (tareas.length) _mtSupDatos.push({ nombre: u.name, tareas: tareas });
+    });
+    var _nOp = function(s) { return String(s || '').trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, ''); };
+    ctrls.forEach(function(c) {
+      var g = _mtSupDatos.find(function(x) { return _nOp(x.nombre) === _nOp(c.operario); });
+      if (!g) { g = { nombre: c.operario || 'Sin operario', tareas: [] }; _mtSupDatos.push(g); }
+      g.tareas.push({ est: '🔎 Ubicación', txt: [c.ubic, c.cod].filter(Boolean).join(' · '), hora: isNaN(Date.parse(c.fecha)) ? '' : new Date(c.fecha).toLocaleDateString('es-AR', { day: '2-digit', month: '2-digit' }) + ' ' + _mtHora({ at: c.fecha }), de: c.por || '', id: c.id, esCtrl: true });
     });
     if (!_mtSupDatos.some(function(o) { return o.nombre === _mtSupSel; })) _mtSupSel = _mtSupDatos.length ? _mtSupDatos[0].nombre : '';
     _mtSupDibujar();
@@ -15230,7 +15242,7 @@ function _mtSupDibujar(msg) {
         '<span style="min-width:108px;">' + _mtEsc(t.est) + '</span>' +
         '<span style="font-weight:800;flex:1;">' + _mtEsc(t.txt) + '</span>' +
         '<span style="font-size:12px;color:var(--c-text3,#666);text-align:right;">' + _mtEsc([t.hora, t.de].filter(Boolean).join(' · ')) + '</span>' +
-        (t.escaneando ? '' : '<button onclick="_mtSupQuitar(' + _iSel + ',' + i + ')" title="Quitar" style="padding:2px 8px;border-radius:6px;border:1px solid #dc2626;background:transparent;color:#dc2626;cursor:pointer;font-size:13px;font-weight:700;">✕</button>') + '</div>';
+        (t.escaneando || t.esCtrl ? '' : '<button onclick="_mtSupQuitar(' + _iSel + ',' + i + ')" title="Quitar" style="padding:2px 8px;border-radius:6px;border:1px solid #dc2626;background:transparent;color:#dc2626;cursor:pointer;font-size:13px;font-weight:700;">✕</button>') + '</div>';
     }).join('');
   }
   m.innerHTML = '<div style="background:var(--c-surface,#fff);color:var(--c-text,#111);border-radius:12px;padding:14px;max-width:420px;width:100%;max-height:80vh;overflow-y:auto;box-shadow:0 8px 32px rgba(0,0,0,0.4);">' +
@@ -15238,14 +15250,14 @@ function _mtSupDibujar(msg) {
       '<div style="font-size:17px;font-weight:800;">👥 Tareas operarios</div>' +
       '<div><button onclick="_mtVerOperarios()" title="Actualizar" style="padding:4px 10px;border-radius:8px;border:none;background:#2563eb;color:#fff;cursor:pointer;font-size:15px;">🔄</button> ' +
       '<button onclick="_mtCerrarModal()" title="Cerrar" style="padding:4px 10px;border-radius:8px;border:none;background:#e5e7eb;color:#111;cursor:pointer;font-size:15px;">✕</button></div>' +
-    '</div>' + cuerpo + '</div>';
+    '</div>' + (!msg && _mtSupSinCtrl ? '<div style="color:#b45309;font-size:14px;margin-bottom:8px;">⚠️ No se pudieron leer los controles de ubicación. Tocá 🔄.</div>' : '') + cuerpo + '</div>';
   m.style.display = 'flex';
 }
 // 03/12: ✕ Quitar (supervisor). REP → se saca de la lista y se ELIMINA (no descuenta nada). Control O.C./palet → solo sale de la lista
 // (la O.C. sigue en Reporte O.C.). Si estaba sin aceptar en la celda A, la celda vuelve a VACIO. Escaneando: sin botón.
 async function _mtSupQuitar(i, j) {
   var o = _mtSupDatos && _mtSupDatos[i], t = o && o.tareas[j];
-  if (!t || t.escaneando || !t.id) return;
+  if (!t || t.escaneando || t.esCtrl || !t.id) return;
   if (!confirm(t.esRep
       ? '¿Quitar la ' + t.txt + ' de ' + o.nombre + ' y ELIMINAR la reposición?\n\nNo se descuenta nada.'
       : '¿Sacar ' + t.txt + ' de la lista de ' + o.nombre + '?\n\nLa O.C. queda en Reporte O.C. para mandarla de nuevo.')) return;
