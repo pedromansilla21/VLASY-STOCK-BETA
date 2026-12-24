@@ -6115,6 +6115,18 @@ function _guardarRackPendiente(oc) {
 }
 async function _enviarRack(p) {
   try {
+    // 24/12: lo que se paso sin ubicacion queda en LOG DESCUENTOS (se ve en Reporte O.C. > Reposiciones como "Revisar")
+    if (p.sinUbi && p.sinUbi.length) {
+      var rS = await (await fetch(GAS_URL, { method: 'POST', body: JSON.stringify({ accion: 'agregarFilas', rango: 'LOG DESCUENTOS!A:K', values: p.sinUbi }) })).json();
+      if (!rS.ok) throw new Error(rS.error || 'no se registro el aviso sin ubicacion');
+      p.sinUbi = [];
+      _grabarRack(_leerRack().map(function(x){ if (x.ocId === p.ocId) x.sinUbi = []; return x; }));
+    }
+    if (!p.filas.length) { // nada para ubicar: todas las lineas sin ubicacion
+      _grabarRack(_leerRack().filter(function(x){ return x.ocId !== p.ocId; }));
+      showToast('✅ Listo. Quedó avisado que no tiene ubicación');
+      return true;
+    }
     await fetch(GAS_URL, { method: 'POST', mode: 'no-cors', body: JSON.stringify({ accion: 'ubicarLineas', movId: p.movId, ocId: p.ocId, palet: p.palet, filas: p.filas, operario: (CURRENT_USER && CURRENT_USER.name) || '' }) });
     var r = await (await fetch(GAS_URL + '?accion=movAplicado&id=' + encodeURIComponent(p.movId), { cache: 'no-store' })).json();
     if (r.ok && r.data === true) {
@@ -6126,11 +6138,12 @@ async function _enviarRack(p) {
   showToast('⚠ No se confirmó la ubicación. Queda pendiente y se reintenta al entrar');
   return false;
 }
-function _ubicarRack(ocId, palet, filas) {
+function _ubicarRack(ocId, palet, filas, sinUbi) {
   var l = _leerRack();
   var p = l.find(function(x){ return x.ocId === ocId; });
   if (!p) { p = { ocId: ocId, palet: palet, movId: 'UBI_' + ocId }; l.push(p); }
   p.filas = filas;
+  p.sinUbi = sinUbi || [];
   _grabarRack(l);
   return _enviarRack(p);
 }
@@ -6177,6 +6190,28 @@ function mostrarPanelConfirmacionRack(ocObj) {
   var _idx = 0;   // índice de línea actual
   var _fase = 'rack'; // 'rack' o 'cajas'
 
+  // 24/12 (Pedro): STOCK POR UBICACION se lee UNA vez al abrir y sirve para todos los escaneos (antes: una lectura por escaneo).
+  // El boton "Avanzar sin ubicacion" sale SOLO si el articulo no tiene ninguna ubicacion cargada.
+  var _ubiRows = null;
+  function _leerUbis() {
+    return sheetsRead("'STOCK POR UBICACION'!A2:M9999").then(function(rows) { _ubiRows = (rows && rows.length) ? rows : null; return rows || []; });
+  }
+  function _tieneUbi(rows, cod) {
+    return rows.some(function(r) { return String(r[0] || '').trim() === String(cod).trim() && /(PICKING|REPOSICION|RESERVA)$/i.test(String(r[12] || '').trim()); });
+  }
+  function _avanzarSinUbi() {
+    var linea = lineasPendientes[_idx], b = document.getElementById('picking-beta-sinubi');
+    if (_fase !== 'rack' || !b || b.disabled) return;
+    b.disabled = true; b.textContent = 'Verificando...';
+    // Se vuelve a leer al tocar: por si le cargaron la ubicacion recien
+    _leerUbis().then(function(rows) {
+      if (!rows.length) throw new Error('sin datos');
+      if (_tieneUbi(rows, linea.cod)) { _alertaGrande('err', '⛔ SÍ TIENE UBICACIÓN', '<b>' + escHtml(linea.cod) + '</b> ya tiene ubicación cargada. Escaneá la etiqueta del rack.'); renderModal(); return; }
+      linea.sinUbi = true;
+      avanzar();
+    }).catch(function() { showToast('⚠ No se pudo verificar la ubicación. Intentá de nuevo.'); renderModal(); });
+  }
+
   // Crear overlay
   var overlay = document.createElement('div');
   overlay.id = 'picking-beta-overlay';
@@ -6194,6 +6229,7 @@ function mostrarPanelConfirmacionRack(ocObj) {
     // 17/12 (pruebas 3): lectura rápida, igual que Cajas (14/12): guardar lo leído a medias y devolver el foco en el acto
     var _viejoScan = document.getElementById('picking-beta-scan');
     var _medioScan = _viejoScan ? _viejoScan.value : '';
+    var _sinUbi = _fase === 'rack' && !!_ubiRows && !_tieneUbi(_ubiRows, linea.cod);
 
     overlay.innerHTML =
       '<div style="background:#1c2128;border:1.5px solid ' + colorUbi + ';border-radius:14px;width:100%;max-width:440px;padding:0;font-family:inherit;overflow:hidden;">' +
@@ -6226,7 +6262,9 @@ function mostrarPanelConfirmacionRack(ocObj) {
             : '<div style="font-size:13px;color:#8b949e;margin-bottom:16px;">📦 ' + faseLabel + '</div>') +
           '<input id="picking-beta-scan" type="text" autocomplete="off" placeholder="Esperando escaneo..." ' +
             'style="width:100%;background:#0d1117;border:1.5px solid ' + colorUbi + ';border-radius:8px;padding:10px 12px;color:#e6edf3;font-size:14px;font-family:monospace;margin-bottom:12px;box-sizing:border-box;">' +
+          (_sinUbi ? '<div style="font-size:14px;font-weight:700;color:#F59E0B;margin-bottom:10px;">⚠ Este artículo no tiene ubicación cargada (' + linea.cant + ' u.)</div>' : '') +
           '<div style="display:flex;gap:8px;">' +
+            (_sinUbi ? '<button id="picking-beta-sinubi" style="flex:1;background:#F59E0B;color:#14161C;border:none;border-radius:8px;padding:12px;font-size:15px;font-weight:700;cursor:pointer;">Avanzar sin ubicación →</button>' : '') +
             (_fase === 'cajas' && linea.cajasConfirmadas === linea.cajasEsperadas
               ? '<button id="picking-beta-siguiente" style="flex:2;background:#4CAF7D;color:#fff;border:none;border-radius:8px;padding:10px;font-size:13px;font-weight:600;cursor:pointer;">Confirmar y continuar →</button>'
               : '') +
@@ -6250,6 +6288,8 @@ function mostrarPanelConfirmacionRack(ocObj) {
     // Siguiente → avanza a siguiente línea o finaliza
     var btnSig = document.getElementById('picking-beta-siguiente');
     if (btnSig) btnSig.addEventListener('click', avanzar);
+    var btnSin = document.getElementById('picking-beta-sinubi');
+    if (btnSin) btnSin.addEventListener('click', _avanzarSinUbi);
 
     // Escaneo
     var inp = document.getElementById('picking-beta-scan');
@@ -6276,8 +6316,10 @@ function mostrarPanelConfirmacionRack(ocObj) {
         return;
       }
       showToast('🔍 Validando ubicación...');
-      sheetsRead("'STOCK POR UBICACION'!A2:M9999").then(function(rows) {
-        var codigoEsc = codigo.trim();
+      var codigoEsc = codigo.trim();
+      var _estaUbi = function(rows) { return (rows || []).some(function(r) { return String(r[12] || '').trim() === codigoEsc; }); };
+      (_estaUbi(_ubiRows) ? Promise.resolve(_ubiRows) : _leerUbis()).then(function(rows) {
+        if (_fase !== 'rack' || lineasPendientes[_idx] !== linea) return; // ya se avanzo mientras leia
         var fila = (rows || []).find(function(r) {
           return String(r[12] || '').trim() === codigoEsc;
         });
@@ -6328,11 +6370,15 @@ function mostrarPanelConfirmacionRack(ocObj) {
     if (_idx >= lineasPendientes.length) {
       // Todas confirmadas → guardar y finalizar
       overlay.remove();
-      var _filasUbi = lineasPendientes.map(function(l) {
+      var _filasSin = lineasPendientes.filter(function(l) { return l.sinUbi; }).map(function(l) {
+        return [new Date().toLocaleString('es-AR'), String(ocObj.id), String(l.cod), String(ocObj.palet || ''), l.lote === '—' ? '' : String(l.lote), '', '', '', 'SIN UBICACION (REVISAR)',
+                'Repuso ' + l.cant + ' u. y el artículo no tiene ubicación cargada: no se sumaron en ninguna ubicación', (CURRENT_USER && CURRENT_USER.name) || ''];
+      });
+      var _filasUbi = lineasPendientes.filter(function(l) { return !l.sinUbi; }).map(function(l) {
         return [l.cod || '—', l.desc || '—', l.categoria || '—', l.marca || '—',
                                 l.cant || 0, l.fecha || '—', l.lote || '—', l.codUbi || '—', l.tipoUbicacion || 'PICKING', 'ENTRADA'];
       });
-      _ubicarRack(ocObj.id, ocObj.palet, _filasUbi);
+      _ubicarRack(ocObj.id, ocObj.palet, _filasUbi, _filasSin);
       window._pickingBetaLineas = null;
       window._pickingBetaConfirmado = false;
       window._pickingBetaOcObj = null;
@@ -6343,6 +6389,7 @@ function mostrarPanelConfirmacionRack(ocObj) {
 
   document.body.appendChild(overlay);
   renderModal();
+  _leerUbis().then(function() { if (_fase === 'rack' && overlay.isConnected) renderModal(); }).catch(function() {});
 }
 // ── FIN PICKING BETA ──────────────────────────────────────────────────────────
 
