@@ -7425,10 +7425,9 @@ var incompletas = remito.filter(function(r){ return (r.unidadesControladas || 0)
   ocObj._esRepEfectiva = !!(ocObj.esReposicion || (ocObj.nro && String(ocObj.nro).indexOf('REP-') === 0));
   if (ocObj._esRepEfectiva) {
     // ── PICKING BETA: mostrar panel de confirmación de destino ──────────────
-    if (CURRENT_USER && CURRENT_USER.pickingBeta) {
-      window._pickingBetaOcObj = ocObj;
-      window._abrirPanelRackAlFinal = ocObj;
-    }
+    // 24/12 (Pedro): sale SIEMPRE, a todos los usuarios (antes dependia del "SI" en USUARIOS col F)
+    window._pickingBetaOcObj = ocObj;
+    window._abrirPanelRackAlFinal = ocObj;
     // ── FIN PICKING BETA ────────────────────────────────────────────────────
 
     // Las OCs de reposición no se conservan en ordenes — se eliminan al finalizar
@@ -12670,10 +12669,9 @@ async function syncUsuarios() {
           var pin = String(r[2] || '').trim();
           var filaAlerta = r[3] ? parseInt(r[3], 10) : null;
           var sesionActiva = r[4] ? String(r[4]).trim() : '';
-          var pickingBeta = String(r[5] || '').trim().toUpperCase() === 'SI';
           // 17/12: col G = PERSONA (agrupa los perfiles de una persona en el login). Vacía → el nombre del perfil.
           var persona = String(r[6] || '').trim().toUpperCase() || nombre.toUpperCase();
-          return { name: nombre, rol: rol, pin: pin, filaAlerta: filaAlerta, sesionActiva: sesionActiva, pickingBeta: pickingBeta, fila: x.fila, persona: persona, soloAlmacen: soloAlmacen };
+          return { name: nombre, rol: rol, pin: pin, filaAlerta: filaAlerta, sesionActiva: sesionActiva, fila: x.fila, persona: persona, soloAlmacen: soloAlmacen };
         });
       try { localStorage.setItem('BETA_stockcontrol_users', JSON.stringify(users)); } catch(e) {}
       return users;
@@ -13034,7 +13032,6 @@ function _completarLogin(selected) {
     color: userColor(selected.name),
     initials: userInitials(selected.name),
     filaAlerta: _esRolPedidos(selected.rol) ? null : (selected.filaAlerta || 1),
-    pickingBeta: selected.pickingBeta === true,
     soloAlmacen: selected.soloAlmacen === true, // 17/12: Supervisor de almacén
     persona: selected.persona || ''
   };
