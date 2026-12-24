@@ -7497,6 +7497,11 @@ var incompletas = remito.filter(function(r){ return (r.unidadesControladas || 0)
           var lineaOrig = ocOrig.lineas.find(function(l){ return l.cod === lineaRep.cod && l.lote === lineaRep.lote; });
           if (!lineaOrig) lineaOrig = ocOrig.lineas.find(function(l){ return l.cod === lineaRep.cod; });
           if (!lineaOrig) return;
+          // 24/12 SUMAR: el lote repuesto no es de esta O.C. (es de otra carga del contenedor) → no bajarle a esta
+          var _nlR = function(x) { return _normLoteHist(String(x == null ? '' : x).trim().toUpperCase()); };
+          var _lotesO = (lineaOrig.divisiones && lineaOrig.divisiones.length > 0) ? lineaOrig.divisiones.map(function(d){ return _nlR(d.lote); }) : [_nlR(lineaOrig.lote)];
+          _lotesO = _lotesO.filter(function(x){ return x && !/^[-–—\s]+$/.test(x); });
+          if ((/^IDI/i.test(String(ocOrig.palet || '').trim()) || loadOrdenes().some(function(o){ return o.id !== ocOrig.id && o.esPalet && !o.esReposicion && String(o.palet || '').trim().toUpperCase() === String(ocOrig.palet || '').trim().toUpperCase(); })) && _lotesO.length && _nlR(lineaRep.lote) && _lotesO.indexOf(_nlR(lineaRep.lote)) < 0) return;
           lineaOrig.cantUnidades = Math.max(0, (lineaOrig.cantUnidades || 0) - cantRestada);
           if (typeof lineaOrig.cantUnidadesAlEscaneo !== 'undefined') {
             lineaOrig.cantUnidadesAlEscaneo = lineaOrig.cantUnidades;
@@ -9575,7 +9580,7 @@ function _paletUbiError(palet, ubicacion) {
   return '';
 }
 
-function guardarOCActual() {
+function guardarOCActual(_agregar) {
   // Protección doble click
   if (guardarOCActual._guardando) return;
   guardarOCActual._guardando = true;
@@ -9607,12 +9612,15 @@ function guardarOCActual() {
     var _npal = function(x){ return String(x || '').trim().toUpperCase(); };
     if (_palNuevo && _palNuevo !== '—') {
       var _ocPal = loadOrdenes().find(function(o){ return o.esPalet && !o.esReposicion && _npal(o.palet) === _npal(_palNuevo); });
-      if (_ocPal) {
-        alert('⚠ Ya existe el palet ' + _palNuevo + ' (O.C. ' + (_ocPal.nro || '') + ' del ' + (_ocPal.fecha || '?') + ').\n\n' +
-              'Eliminá o renombrá esa O.C. antes de reutilizar el nombre.\nNo se guardó nada.');
+      // 24/12 (Pedro): si el palet o contenedor ya existe, botón AGREGAR: lo que se escanee se SUMA a lo que ya tiene
+      if (_ocPal && _agregar !== true) {
         guardarOCActual._guardando = false;
+        _alertaGrande('warn', escHtml(_ocPal.palet) + ' YA EXISTE',
+          'O.C. ' + escHtml(_ocPal.nro || '') + ' del ' + escHtml(_ocPal.fecha || '?') + '.<br><br>Lo que escanees se <b>SUMA</b> a lo que ya tiene. No se borra nada.',
+          [{ t: '➕ AGREGAR', f: 'guardarOCActual(true)' }, { t: 'Volver', f: '' }]);
         return;
       }
+      if (_ocPal) document.getElementById('rem-palet').value = _ocPal.palet; // mismo nombre exacto que en el HISTORIAL
     }
   }
 
@@ -10036,7 +10044,7 @@ function renderOrdenes() {
         (oc.obs ? '<div style="font-size:12px; color:var(--c-text2); margin-bottom:12px; padding:8px 10px; background:var(--c-surface2); border-radius:var(--radius-sm);">📝 ' + escHtml(oc.obs) + '</div>' : '') +
         renderResumenEscaneo(oc) +
         renderItemsFueraOCReporte(oc) +
-        '<div id="oc-lineas-wrap-' + oc.id + '">' + renderLineasOCTable((_paletStockData[oc.id] || oc.lineas), oc.id) + '</div>' +
+        '<div id="oc-lineas-wrap-' + oc.id + '">' + renderLineasOCTable((_paletStockData[oc.id] || oc.lineas), oc.id) + _notaOtrasCargas(oc.id) + '</div>' +
         '<div class="oc-actions">' +
           '<button class="btn btn-primary btn-sm" onclick="enviarOCAlEscaneo(' + "'" + oc.id + "'" + ')"><i class="ti ti-barcode"></i> Enviar al escaneo</button>' +
                    (oc.esPalet && oc.estadoManual === 'finalizado' ? '<button class="btn btn-sm" style="background:var(--c-teal,#0D9488);color:#fff;border-color:var(--c-teal,#0D9488);" onclick="abrirModalReposicion(' + "'" + oc.id + "'" + ')"><i class="ti ti-arrow-back-up"></i> Reposición</button>' : '') +
@@ -10360,6 +10368,29 @@ function _normLoteHist(v) {
   if (/^\d+$/.test(s)) return String(parseInt(s, 10));
   return s;
 }
+// 24/12 SUMAR (Pedro): un contenedor puede tener varias cargas (O.C.) del mismo artículo. Mismo criterio que el GAS
+// (tsDeOC_ / filaDeOtraOC_): col T = O.C. dueña; sin col T = cargada antes del 25/11/2026.
+function _tsDeOC(id) {
+  var s = String(id || '').trim();
+  var m = /_(\d{13})$/.exec(s);
+  if (m) return parseInt(m[1], 10);
+  m = /_(\d{4})-(\d{2})-(\d{2})/.exec(s);
+  return m ? Date.UTC(+m[1], +m[2] - 1, +m[3], 3) : 0;
+}
+function _filaDeOtraOC(row, ocId) {
+  var t = String((row && row[19]) || '').trim(), oc = String(ocId || '').trim();
+  if (!oc) return false;
+  if (t) return t !== oc;
+  return _tsDeOC(oc) >= Date.UTC(2026, 10, 25, 3);
+}
+// Aviso debajo de la tabla de la O.C.: lo que hay en el mismo contenedor pero es de otra carga
+var _paletOtrasCargas = {};
+function _notaOtrasCargas(ocId) {
+  var o = _paletOtrasCargas[ocId] || {}, ks = Object.keys(o);
+  if (!ks.length) return '';
+  return '<div style="margin-top:8px; padding:8px 10px; border:1px solid var(--c-border); border-radius:8px; font-size:12px; color:var(--c-text2);">' +
+    '<b>En el mismo contenedor, de otras cargas:</b> ' + ks.map(function(k) { return escHtml(k) + ': <b>' + o[k] + '</b> u.'; }).join(' · ') + '</div>';
+}
 // Tipo de fecha de HISTORIAL DE PALETS (col P) con la escritura de los selects
 function _tipoFechaHist(v) {
   var s = String(v == null ? '' : v).trim().toLowerCase();
@@ -10388,12 +10419,13 @@ async function _verificarHistorialPalet(filasEnviadas, intento) {
   var esperas = [8000, 12000, 15000, 20000];
   await new Promise(function(r){ setTimeout(r, esperas[Math.min(intento, esperas.length - 1)]); });
   var data = null;
-  try { data = await sheetsRead("'HISTORIAL DE PALETS'!A:R"); } catch (e) { data = null; }
+  try { data = await sheetsRead("'HISTORIAL DE PALETS'!A:T"); } catch (e) { data = null; }
   var faltantes = {};
   var hayFaltantes = false;
   if (data) {
     var palet = String(filasEnviadas[0].palet || '').trim();
-    var filasSheet = data.filter(function(r){ return String(r[8] || '').trim() === palet; });
+    var _ocVerif = filasEnviadas[0].ocId || ''; // 24/12 SUMAR: comparar solo con las filas de ESTA O.C.
+    var filasSheet = data.filter(function(r){ return String(r[8] || '').trim() === palet && !_filaDeOtraOC(r, _ocVerif); });
     var usadas = {};
     filasEnviadas.forEach(function(f) {
       // COMPLETAR PALET es un artículo inventado: no se verifica (su fecha mal cargada, ej. "1-01", nunca coincide y daba NO CONFIRMADO falso)
@@ -10462,7 +10494,7 @@ async function _cargarStockFrescoPalet(ocId) {
     if (!oc || !oc.esPalet || !oc.palet || oc.estadoManual !== 'finalizado') return;
     showToast('🔄 Actualizando stock del palet...');
 
-    var url = GAS_URL + '?accion=leerRango&rango=' + encodeURIComponent("'HISTORIAL DE PALETS'!A:P");
+    var url = GAS_URL + '?accion=leerRango&rango=' + encodeURIComponent("'HISTORIAL DE PALETS'!A:T");
     var resp = await fetch(url, { cache: 'no-store' });
     var data = await resp.json();
     if (!data.ok || !Array.isArray(data.data) || data.data.length === 0) { showToast('⚠ No se pudo actualizar, probá de nuevo'); return; }
@@ -10470,6 +10502,15 @@ async function _cargarStockFrescoPalet(ocId) {
     var paletNum = String(oc.palet || '').trim();
     var filas = data.data.filter(function(row){ return String(row[8]||'').trim() === paletNum; });
         if (filas.length === 0) { showToast('⚠ Este palet no aparece en HISTORIAL DE PALETS'); return; }
+    // 24/12 SUMAR: la tabla (y Editar, que usa esta lista) lleva SOLO las filas de esta O.C.; lo de otras cargas va en un aviso.
+    // Si no, Editar volvía a grabar lo ajeno con esta O.C. y duplicaba el stock.
+    var _otras = {};
+    filas.forEach(function(row) {
+      var c = String(row[0] || '').trim(), u = parseInt(row[4], 10) || 0;
+      if (c && u > 0 && _filaDeOtraOC(row, ocId)) _otras[c] = (_otras[c] || 0) + u;
+    });
+    _paletOtrasCargas[ocId] = _otras;
+    filas = filas.filter(function(row) { return !_filaDeOtraOC(row, ocId); });
 
     // Agrupar por Cod (misma lógica que abrirModalReposicion)
     var grupos = {}, ordenCods = [];
@@ -10529,6 +10570,8 @@ async function _cargarStockFrescoPalet(ocId) {
     }).map(function(linea) {
       if (_pendSinEscanear(linea)) return linea;
       var fresca = lineasFrescas.find(function(lf){ return String(lf.cod) === String(linea.cod); });
+      // 24/12 SUMAR: el artículo está en el contenedor pero es todo de otra carga → de esta O.C. no queda nada
+      if (!fresca && _otras[String(linea.cod).trim()]) { fresca = { cantUnidades: 0, divisiones: [], lote: linea.lote, fechaLote: linea.fechaLote, mes: linea.mes, anio: linea.anio }; }
       if (!fresca) return linea;
              var lineaDisplay = Object.assign({}, linea, {
           cantUnidades: fresca.cantUnidades,
@@ -10553,7 +10596,7 @@ async function _cargarStockFrescoPalet(ocId) {
     }
 
     // Re-renderizar la tabla de líneas en ambos paneles (Órdenes y Reporte)
-    var tablaHtml = renderLineasOCTable(lineasParaMostrar, ocId);
+    var tablaHtml = renderLineasOCTable(lineasParaMostrar, ocId) + _notaOtrasCargas(ocId);
     var wrapOC = document.getElementById('oc-lineas-wrap-' + ocId);
     if (wrapOC) wrapOC.innerHTML = tablaHtml;
     var wrapRC = document.getElementById('rc-lineas-wrap-' + ocId);
@@ -10700,7 +10743,7 @@ async function abrirModalReposicion(ocId) {
   // Leer HISTORIAL DE PALETS desde el Sheet para tener divisiones y stock actuales
   var lineasParaModal = oc.lineas || [];
   try {
-    var url = GAS_URL + '?accion=leerRango&rango=' + encodeURIComponent("'HISTORIAL DE PALETS'!A:P");
+    var url = GAS_URL + '?accion=leerRango&rango=' + encodeURIComponent("'HISTORIAL DE PALETS'!A:T");
     var resp = await fetch(url, { cache: 'no-store' });
     var data = await resp.json();
     if (data.ok && Array.isArray(data.data) && data.data.length > 0) {
@@ -10714,8 +10757,14 @@ async function abrirModalReposicion(ocId) {
         filas.forEach(function(row) {
           var cod = String(row[0]||'').trim();
           if (!cod) return;
-          if (!grupos[cod]) { grupos[cod] = { cod:cod, desc:row[1]||'—', rows:[] }; ordenCods.push(cod); }
-          grupos[cod].rows.push(row);
+          if (!grupos[cod]) { grupos[cod] = { cod:cod, desc:row[1]||'—', rows:[], propias:[] }; ordenCods.push(cod); }
+          if (!_filaDeOtraOC(row, oc.id)) grupos[cod].propias.push(row);
+          // 24/12 SUMAR: el mismo lote y fecha en varias cargas se muestra como UNA línea (se repone del contenedor entero)
+          var _igual = grupos[cod].rows.find(function(x) {
+            return String(x[7]||'').trim() === String(row[7]||'').trim() && _normFechaHist(x[6]) === _normFechaHist(row[6]);
+          });
+          if (_igual && String(_igual[19]||'') !== String(row[19]||'')) { _igual[4] = (parseInt(_igual[4],10)||0) + (parseInt(row[4],10)||0); return; }
+          grupos[cod].rows.push(row.slice());
         });
         // Reconstruir líneas con divisiones desde el Sheet
         lineasParaModal = ordenCods.map(function(cod, idx) {
@@ -10755,7 +10804,11 @@ async function abrirModalReposicion(ocId) {
         if (ocIdx >= 0) {
           lineasParaModal.forEach(function(lineaFresca) {
             var lineaLocal = ordenesLocal[ocIdx].lineas ? ordenesLocal[ocIdx].lineas.find(function(l){ return String(l.cod) === String(lineaFresca.cod); }) : null;
-            if (lineaLocal) {
+            // 24/12 SUMAR: la O.C. guarda SOLO lo suyo (el cartel muestra el contenedor entero)
+            var _gr = grupos[String(lineaFresca.cod)], _hayOtras = _gr && _gr.propias.length < filas.filter(function(r){ return String(r[0]||'').trim() === String(lineaFresca.cod); }).length;
+            if (lineaLocal && _hayOtras) {
+              if (_gr.propias.length > 0) lineaLocal.cantUnidades = _gr.propias.reduce(function(s,r){ return s+(parseInt(r[4],10)||0); },0);
+            } else if (lineaLocal) {
               lineaLocal.cantUnidades = lineaFresca.cantUnidades;
               if (lineaFresca.divisiones && lineaFresca.divisiones.length > 0) {
                 lineaLocal.divisiones = lineaFresca.divisiones;
@@ -13753,7 +13806,7 @@ function renderReporteCompras() {
           '<div class="oc-meta-item"><div class="oc-meta-label">Guardada</div><div class="oc-meta-val" style="font-size:10px;">' + (oc.savedAt ? new Date(oc.savedAt).toLocaleString('es-AR',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}) : '—') + '</div></div>' +
         '</div>' +
         (oc.obs ? '<div style="font-size:12px; color:var(--c-text2); margin-bottom:12px; padding:8px 10px; background:var(--c-surface2); border-radius:var(--radius-sm);">📝 ' + escHtml(oc.obs) + '</div>' : '') +
-        '<div id="rc-lineas-wrap-' + oc.id + '">' + renderLineasOCTable((_paletStockData[oc.id] || oc.lineas), oc.id) + '</div>' +
+        '<div id="rc-lineas-wrap-' + oc.id + '">' + renderLineasOCTable((_paletStockData[oc.id] || oc.lineas), oc.id) + _notaOtrasCargas(oc.id) + '</div>' +
         '<div class="oc-actions">' + acciones + '</div>' +
       '</div>';
     container.appendChild(card);
