@@ -2545,7 +2545,13 @@ async function _sincronizarEscaneosANube() {
       || (itemsFueraOC || []).find(function(x){ return String(x.cod).trim() === String(r.cod).trim(); });
     var upCajaDiv = parseInt(linea && (linea.unidadesPorCaja || linea.cantCaja) || 1, 10) || 1;
     var tieneDiv = linea && linea.divisiones && linea.divisiones.length > 0;
-    var codKey = String(r.cod).trim();
+    // 28/12: por LÍNEA y no por código (dos líneas divididas del mismo artículo se mezclaban)
+    var codKey = String(r.cod).trim() + '#' + remito.indexOf(linea);
+    // Palet que volvió a escaneo: lo que cada lote ya tenía no es de esta tanda de escaneos
+    if (tieneDiv && !_asigDiv[codKey]) {
+      var _yaL = Object.assign({}, remitoDatos.yaCargado && remitoDatos.yaLotes && remitoDatos.yaLotes[String(r.cod).trim()]);
+      _asigDiv[codKey] = linea.divisiones.map(function(d) { var kL = _nlEsc(d.lote), n = _yaL[kL] || 0; _yaL[kL] = 0; return n; });
+    }
     var _fila = function(fecha, lote, palet, cant, cont) {
       return [
         remitoDatos.nro || '',
@@ -5906,6 +5912,7 @@ function renderTablaRemito() {
 
 
 function renderTablaControl() {
+  _edicionVigente(); // 28/12: descarta el pedido de edición de una tarea que ya no está
   // Actualizar barra de info de OC
   var bar = document.getElementById('oc-info-bar');
   var nroEl = document.getElementById('oc-info-nro');
@@ -6087,6 +6094,7 @@ function renderTablaControl() {
     var rows = tb.querySelectorAll('tr');
     if (rows[pendientes.length]) tb.insertBefore(sep, rows[pendientes.length]);
   }
+  _pintarEdicion(); // 28/12: el casillero de Editar no se pierde al redibujar
 }
 
 
@@ -6402,9 +6410,49 @@ function mostrarPanelConfirmacionRack(ocObj) {
 // ── FIN PICKING BETA ──────────────────────────────────────────────────────────
 
 // ── EDICIÓN MANUAL DE CANTIDAD ──────────────────────────────────────────
-var _edicionManualPendiente = null; // { idx, cod, filaAlerta }
+var _edicionManualPendiente = null; // { linea, idx, ocId, cod, clave, filaAlerta, valor, leyendo }
 var _edicionManualAprobada  = false;
 
+// 28/12: el pedido vale solo para ESA línea de ESA tarea. Si se finalizó, se devolvió o se abrió otra, se descarta
+// (antes la aprobación caía en el artículo que estuviera en el mismo renglón y Editar quedaba trabado).
+function _edicionVigente() {
+  var p = _edicionManualPendiente;
+  if (!p) return null;
+  var i = remito.indexOf(p.linea);
+  if (i >= 0 && String((remitoDatos && remitoDatos.ocId) || '') === p.ocId) { p.idx = i; return p; }
+  var _sinRespuesta = !_edicionManualAprobada;
+  _edicionManualPendiente = null;
+  _edicionManualAprobada  = false;
+  if (_sinRespuesta) _limpiarCeldaEdicion(p.filaAlerta); // que al supervisor no le quede un pedido de una tarea cerrada
+  return null;
+}
+function _limpiarCeldaEdicion(fila) {
+  fetch(GAS_URL, { method: 'POST', mode: 'no-cors', body: JSON.stringify({ accion: 'limpiarRango', rango: 'ALERTAS!C' + fila }) }).catch(function(){});
+}
+function _enviarSolicitudEdicion(p) {
+  showToast('Enviando solicitud al supervisor...');
+  fetch(GAS_URL, {
+    method: 'POST', mode: 'no-cors',
+    body: JSON.stringify({ accion: 'escribirRango', rango: 'ALERTAS!C' + p.filaAlerta, values: [['SOLICITUD_EDICION|' + p.clave + '|' + p.cod + '|' + CURRENT_USER.name]] })
+  }).then(function() { showToast('✅ Solicitud enviada al supervisor'); })
+    .catch(function() { showToast('⚠ Sin conexión: la solicitud no salió. Tocá Editar de nuevo.'); });
+}
+// Vuelve a mostrar el estado y lo ya tipeado cada vez que se redibuja la tabla (cada escaneo la redibuja)
+function _pintarEdicion() {
+  var p = _edicionManualPendiente;
+  if (!p) return;
+  if (_edicionManualAprobada) _actualizarEstadoEdicion(p.idx, 'approved', '✅ Aprobado — ingresá la cantidad:');
+  else _actualizarEstadoEdicion(p.idx, 'waiting', '⏳ Esperando aprobación del supervisor...');
+  var inp = document.querySelector('.edit-cant-' + p.idx);
+  if (!inp) return;
+  if (p.valor) inp.value = p.valor;
+  inp.oninput = function() { p.valor = inp.value; };
+}
+function _frenoFinalizando() {
+  if (!window._busy_finalizarControl && !window._leyendoPalet) return false;
+  showToast(window._leyendoPalet ? 'Esperá, se está cargando el palet' : 'Esperá, se está finalizando');
+  return true;
+}
 // 21/12 (chequeo 18/12, propuesta 1): en una REP no se puede tipear la cantidad sin haber
 // escaneado al menos 1 caja/unidad de esa línea (REP tipeadas sin escanear: 3.150 u., p441).
 function _esRepActual() {
@@ -6434,37 +6482,56 @@ function _frenoRepSinEscaneo(idx) {
 
 function solicitarEdicionManual(idx) {
   if (!CURRENT_USER || !CURRENT_USER.filaAlerta) { showToast('⚠ Tu usuario no tiene fila de alerta asignada'); return; }
-  if (_edicionManualPendiente) { showToast('⚠ Ya hay una solicitud pendiente. Esperá la respuesta del supervisor.'); return; }
+  if (_frenoFinalizando()) return;
   var r = remito[idx];
   if (!r) return;
+  var p = _edicionVigente();
+  if (p && p.linea === r) {
+    if (_edicionManualAprobada) { _pintarEdicion(); return; }
+    if (p.leyendo) return;
+    // 2do toque en la misma línea: se busca la respuesta (1 lectura por toque) y, si el pedido no llegó, se manda de nuevo
+    p.leyendo = true;
+    showToast('🔍 Buscando la respuesta...');
+    sheetsRead('ALERTAS!A' + p.filaAlerta + ':C' + p.filaAlerta).then(function(rows) {
+      p.leyendo = false;
+      if (_edicionManualPendiente !== p || _edicionManualAprobada) return;
+      _checkRespuestaEdicion(rows);
+      if (_edicionManualPendiente !== p || _edicionManualAprobada) return;
+      if (String((rows && rows[0] && rows[0][2]) || '').indexOf(p.clave) >= 0) showToast('⏳ El supervisor todavía no respondió');
+      else _enviarSolicitudEdicion(p);
+    }).catch(function() { p.leyendo = false; showToast('⚠ Sin conexión. Probá de nuevo.'); });
+    return;
+  }
   if (_frenoRepSinEscaneo(idx)) return;
-  var ocId = remitoDatos ? (remitoDatos.id || '') : '';
-  var fila = CURRENT_USER.filaAlerta;
-  fetch(GAS_URL, {
-    method: 'POST', mode: 'no-cors',
-    body: JSON.stringify({ accion: 'escribirRango', rango: 'ALERTAS!C' + fila, values: [['SOLICITUD_EDICION|' + ocId + '|' + r.cod + '|' + CURRENT_USER.name]] })
-  });
-  _edicionManualPendiente = { idx: idx, cod: r.cod, filaAlerta: fila };
+  // En otra línea: el pedido nuevo reemplaza al anterior (hay una sola celda por operario)
+  if (p) _actualizarEstadoEdicion(p.idx, 'hidden');
+  var ocId = String((remitoDatos && remitoDatos.ocId) || '');
+  // La clave viaja en el lugar del ocId y el supervisor la devuelve igual: así solo sirve la respuesta a ESTE pedido
+  _edicionManualPendiente = { linea: r, idx: idx, ocId: ocId, cod: r.cod, clave: ocId + '#' + Date.now(), filaAlerta: CURRENT_USER.filaAlerta, valor: '' };
   _edicionManualAprobada  = false;
-  _actualizarEstadoEdicion(idx, 'waiting', '⏳ Esperando aprobación del supervisor...');
-  showToast('✅ Solicitud enviada al supervisor');
+  _pintarEdicion();
+  _enviarSolicitudEdicion(_edicionManualPendiente);
 }
 
 function confirmarEdicionManual(idx) {
   var inputEl = document.querySelector('.edit-cant-' + idx);
   if (!inputEl) return;
-  var val = parseInt(inputEl.value, 10);
-  if (isNaN(val) || val < 0) { showToast('⚠ Ingresá una cantidad válida'); return; }
+  if (_frenoFinalizando()) return;
+  var _pEd = _edicionVigente();
+  if (!_pEd || !_edicionManualAprobada || _pEd.idx !== idx) { showToast('⚠ Esta edición no está aprobada. Tocá Editar de nuevo.'); return; }
+  // Solo números enteros de hasta 5 cifras: un código de barras leído en el casillero entraba como cantidad
+  var _txtEd = String(inputEl.value || '').trim();
+  if (!/^\d{1,5}$/.test(_txtEd)) { inputEl.value = ''; _pEd.valor = ''; showToast('⚠ Ingresá una cantidad válida'); return; }
+  var val = parseInt(_txtEd, 10);
   var r = remito[idx];
   if (!r) return;
   if (_frenoRepSinEscaneo(idx)) return; // 21/12: también acá por si la aprobación llegó antes del cambio
+  if (_esRepActual() && val > _uEspBase(r)) { showToast('⛔ Se pidieron ' + _uEspBase(r) + ' u.: no se puede reponer más de lo pedido'); return; }
   var _antesEd = r.unidadesControladas || 0;
   r.unidadesControladas = val;
   // 21/12 (errores lógica 1): cajas/sueltas acordes al número editado (como Bajas); si no,
   // el próximo escaneo recalculaba cajas × u./caja y borraba lo editado sin aviso (540 → 36)
-  var _ccEd = r.cantCaja || 1;
-  r.cajasEscaneadas = Math.floor(val / _ccEd);
-  r.unidadesSueltas = val % _ccEd;
+  _igualarCajas(r);
   // Dejar la diferencia en el registro para que ESCANEOS dé lo real
   // (antes quedaba solo lo escaneado: P52 755 = 1 en vez de 540)
   if (val !== _antesEd) {
@@ -6481,12 +6548,14 @@ function confirmarEdicionManual(idx) {
   }
   _edicionManualPendiente = null;
   _edicionManualAprobada  = false;
-  _actualizarEstadoEdicion(idx, 'hidden');
+  renderTablaRemito();
   renderTablaControl();
+  updateMetrics();
   triggerAutosave();
   showToast('✅ Cantidad actualizada: ' + val + ' u.');
+  // Igual que Bajas: el foco vuelve al campo de escaneo; si no, la lectura siguiente se perdía
+  setTimeout(function() { var s = document.getElementById('scan-input'); if (s && s.offsetParent) { try { s.focus({ preventScroll: true }); } catch (e) { s.focus(); } } }, 0);
 }
-
 function _actualizarEstadoEdicion(idx, estado, texto) {
   var estadoEl = document.querySelector('.edit-estado-' + idx);
   var inputArea = document.querySelector('.edit-input-area-' + idx);
@@ -6514,28 +6583,26 @@ function _actualizarEstadoEdicion(idx, estado, texto) {
 }
 
 function _checkRespuestaEdicion(rows) {
-  if (!_edicionManualPendiente) return;
+  var p = _edicionVigente();
+  if (!p) return;
   if (!rows || rows.length === 0) return;
   var fila = rows[0];
-  var valorC = (fila && fila.length > 2) ? String(fila[2] || '').trim() : '';
-  if (!valorC || valorC === 'VACIO' || valorC === '') return;
-  var partes = valorC.split('|');
+  var partes = ((fila && fila.length > 2) ? String(fila[2] || '').trim() : '').split('|');
   var tipo = partes[0] || '';
-  var idx  = _edicionManualPendiente.idx;
+  if (partes[1] !== p.clave) return; // 28/12: respuesta a otro pedido (viejo, de otra tarea o de otro artículo)
   if (tipo === 'APROBADO' && !_edicionManualAprobada) {
     _edicionManualAprobada = true;
-    _actualizarEstadoEdicion(idx, 'approved', '✅ Aprobado — ingresá la cantidad:');
+    _pintarEdicion();
     showToast('✅ Solicitud aprobada por el supervisor');
-    fetch(GAS_URL, { method: 'POST', mode: 'no-cors', body: JSON.stringify({ accion: 'limpiarRango', rango: 'ALERTAS!C' + _edicionManualPendiente.filaAlerta }) });
+    _limpiarCeldaEdicion(p.filaAlerta);
   } else if (tipo === 'RECHAZADO') {
-    _actualizarEstadoEdicion(idx, 'rejected', '❌ Solicitud rechazada');
+    _actualizarEstadoEdicion(p.idx, 'rejected', '❌ Solicitud rechazada');
     showToast('❌ El supervisor rechazó la solicitud');
-    fetch(GAS_URL, { method: 'POST', mode: 'no-cors', body: JSON.stringify({ accion: 'limpiarRango', rango: 'ALERTAS!C' + _edicionManualPendiente.filaAlerta }) });
+    _limpiarCeldaEdicion(p.filaAlerta);
     _edicionManualPendiente = null;
     _edicionManualAprobada  = false;
   }
-}
-// ── FIN EDICIÓN MANUAL ──────────────────────────────────────────────────
+}// ── FIN EDICIÓN MANUAL ──────────────────────────────────────────────────
 
 // 17/12 (pruebas 5): después de Bajas (aceptar o cancelar) el foco vuelve al campo de escaneo; si no, la lectura siguiente se perdía
 function restarUnidadesControl(i) {
@@ -6545,7 +6612,7 @@ function restarUnidadesControl(i) {
 }
 function _restarUnidadesControlInt(i) {
   var r = remito[i];
-  if (!r) return;
+  if (!r || _frenoFinalizando()) return;
   var totalActual = r.unidadesControladas || 0;
   if (totalActual <= 0) { showToast('No hay unidades para dar de baja'); return; }
 
@@ -7406,6 +7473,9 @@ async function finalizarControl(vencOk, menosOk) {
       return;
     }
     var _huboAj = false, _noAj = [];
+    // 28/12: la ubicación sale de HISTORIAL (si la cambiaron mientras se escaneaba, volvía la vieja). Solo filas con stock.
+    var _fUbi = _rowsAg.find(function(r) { return r && String(r[8] || '').trim() === String(_datosAg.palet || '').trim() && (parseInt(r[4], 10) || 0) > 0 && !_filaDeOtraOC(r, _datosAg.ocId) && r[10] && !/^[-–—\s]*$/.test(String(r[10])); });
+    if (_fUbi) remitoDatos.ubicacion = String(_fUbi[10]).trim();
     // Carga anterior que todavía no llegó a la hoja (recién finalizada): no hay con qué comparar, vale la O.C.
     var _sinHoja = remitoDatos.sinHoja && !_tieneFilasHist(_rowsAg, remitoDatos.palet, remitoDatos.ocId);
     if (!_sinHoja) Object.keys(remitoDatos.yaCargado).forEach(function(c) {
@@ -7932,7 +8002,8 @@ function processScan() {
     // Unidades reales de este escaneo (EAN suelto = 1, no una caja) y la línea
     // a la que se sumó: con el mismo artículo en varios lotes, ESCANEOS tiene
     // que llevar el lote de ESA línea (antes todos subían con el de la primera).
-    unidades:   (art.cbSuelto && raw === art.cbSuelto) ? 1 : (art.cantCaja || 1),
+    // 28/12: las mismas unidades que se le suman a la línea (la u./caja de la O.C. puede ser distinta a la de Artículos)
+    unidades:   (art.cbSuelto && raw === art.cbSuelto) ? 1 : ((linea ? linea.cantCaja : art.cantCaja) || 1),
     idxLinea:   linea ? remito.indexOf(linea) : -1
   });
   renderRegistro();
@@ -8096,10 +8167,14 @@ function cancelarUbicacion(ocId) {
 async function guardarUbicacion(ocId) {
   var inp = document.getElementById('ubi-input-' + ocId);
   if (!inp) return;
-  var nuevaUbi = inp.value.trim();
+  var nuevaUbi = inp.value.trim().toUpperCase(); // 28/12: igual que en HISTORIAL
   // 30/11 fix C93: si la O.C. está finalizada, traerla fresca de la hoja antes de guardar (+1 lectura)
   var _ocC93 = loadOrdenes().find(function(o){ return o.id === ocId; });
-  if (_ocC93 && _ocC93.estadoManual === 'finalizado' && !(await _ordenesFrescasC93())) return;
+  if (_ocC93 && _ocC93.esPalet) { // 28/12: misma validación que Editar (vacío dejaba el palet sin ubicación)
+    var _errUbi = _paletUbiError('X0', nuevaUbi);
+    if (_errUbi) { _alertaGrande('err', '⛔ NO SE GUARDÓ', _errUbi); return; }
+  }
+  if (_ocC93 && !(await _ordenesFrescasC93())) return; // 28/12: siempre (en escaneo la copia de esta PC también puede ser vieja)
   var ordenes = loadOrdenes();
   var ocIdx = ordenes.findIndex(function(o){ return o.id === ocId; });
   if (ocIdx < 0) return;
@@ -8482,62 +8557,63 @@ function renderRegistro() {
   });
 }
 
-function borrarCorreccion(idx, codArt) {
-  var item = registro[idx];
-  var cant = Math.abs(item.cantidad || 1);
-  if (!confirm('¿Deshacer esta corrección? Se van a volver a sumar ' + cant + ' u.')) return;
+// 28/12: a quién le sumó ese renglón del registro: su línea (aunque el código esté 2 veces) o el producto fuera de O.C.
+function _destinoRegistro(reg) {
+  var c = String(reg.cod).trim(), es = function(x) { return String(x.cod).trim() === c; };
+  var l = (reg.idxLinea >= 0 && remito[reg.idxLinea] && es(remito[reg.idxLinea])) ? remito[reg.idxLinea] : remito.find(es);
+  if (l) return { u: l.unidadesControladas || 0, k: l.cantCaja || 1, poner: function(n) { l.unidadesControladas = n; _igualarCajas(l); } };
+  var x = (itemsFueraOC || []).find(es);
+  if (x) return { u: x.unidadesTotal || 0, k: x.cantCaja || 1, poner: function(n) { x.unidadesTotal = n; x.cajasEscaneadas = Math.floor(n / (x.cantCaja || 1)); x.unidadesSueltas = n % (x.cantCaja || 1); } };
+  return null;
+}
+// Saca un renglón del registro y descuenta EXACTAMENTE lo que ese renglón había sumado (o devuelve lo que había restado)
+function _sacarDelRegistro(idx, titulo) {
+  var reg = registro[idx];
+  if (!reg || _frenoFinalizando()) return false;
+  var d = _destinoRegistro(reg);
+  var n = reg.correccion ? (parseInt(reg.cantidad, 10) || 0) : (typeof reg.unidades === 'number' ? reg.unidades : ((d && d.k) || 1));
+  if (d && d.u - n < 0) { alert('No se puede: quedarían menos de 0 u.\n\nHay una corrección posterior (Editar o Bajas). Deshacé primero esa.'); return false; }
+  if (!confirm(titulo + (n < 0 ? ' Se van a volver a sumar ' + (-n) + ' u.' : ' Se van a descontar ' + n + ' u.'))) return false;
   registro.splice(idx, 1);
-  var linea = remito.find(function(r){ return r.cod === codArt; });
-  if (linea) {
-    var cantCaja = linea.cantCaja || 1;
-    var nuevoTotal = (linea.unidadesControladas || 0) + cant;
-    linea.cajasEscaneadas    = Math.floor(nuevoTotal / cantCaja);
-    linea.unidadesSueltas    = nuevoTotal % cantCaja;
-    linea.unidadesControladas = nuevoTotal;
-  }
+  if (d) d.poner(d.u - n);
   renderRegistro();
+  renderItemsFueraOC();
   renderTablaRemito();
   renderTablaControl();
   updateMetrics();
   triggerAutosave();
+  return true;
+}
+function borrarCorreccion(idx) {
+  _sacarDelRegistro(idx, '¿Deshacer esta corrección?');
 }
 
-function borrarEscaneo(idx, codArt) {
-  if (!confirm('¿Eliminar este escaneo? Se va a descontar una caja del artículo correspondiente.')) return;
-  var _regB = registro[idx];
-  registro.splice(idx, 1);
-  // 21/12 (errores lógica 1): la línea de ESE escaneo (mismo código en 2 lotes) y restar solo lo que
-  // sumó ese escaneo (1 u. si fue EAN), sin borrar sueltas ni una edición manual aprobada
-  var linea = (_regB && _regB.idxLinea >= 0 && remito[_regB.idxLinea] && remito[_regB.idxLinea].cod === codArt)
-    ? remito[_regB.idxLinea] : remito.find(function(r){ return r.cod === codArt; });
-  if (linea && (linea.unidadesControladas || 0) > 0) {
-    var _ccB = linea.cantCaja || 1;
-    var _uB = (_regB && _regB.unidades) ? _regB.unidades : _ccB;
-    var _totB = Math.max(0, (linea.unidadesControladas || 0) - _uB);
-    linea.cajasEscaneadas = Math.floor(_totB / _ccB);
-    linea.unidadesSueltas = _totB % _ccB;
-    linea.unidadesControladas = _totB;
-  }
-  renderRegistro();
-  renderTablaRemito();
-  renderTablaControl();
-  updateMetrics();
-  triggerAutosave();
-  showToast('Escaneo eliminado');
+function borrarEscaneo(idx) {
+  if (_sacarDelRegistro(idx, '¿Eliminar este escaneo?')) showToast('Escaneo eliminado');
 }
-
 function limpiarRegistro() {
   if (registro.length === 0) return;
+  if (_frenoFinalizando()) return;
   if (!confirm('Limpiar todo el registro de esta sesion? Esta accion no se puede deshacer.')) return;
+  // 28/12: también las sueltas; y en un palet que ya tenía stock se vuelve a lo que había (antes quedaba en 0)
+  remito.forEach(function(r, i) {
+    var suma = 0;
+    registro.forEach(function(g) {
+      var j = (g.idxLinea >= 0 && remito[g.idxLinea] && remito[g.idxLinea].cod === g.cod) ? g.idxLinea : remito.findIndex(function(x){ return x.cod === g.cod; });
+      if (j === i) suma += g.correccion ? (g.cantidad || 0) : (g.unidades || 0);
+    });
+    r.unidadesControladas = remitoDatos.yaCargado ? Math.max(0, (r.unidadesControladas || 0) - suma) : 0;
+    _igualarCajas(r);
+  });
   registro = [];
   itemsFueraOC = [];
   _registroSincronizadoHasta = 0; // se borró todo el registro local, no queda nada "ya sincronizado"
   renderRegistro();
   renderItemsFueraOC();
-  remito.forEach(function(r){ r.cajasEscaneadas = 0; r.unidadesControladas = 0; });
   renderTablaRemito();
   renderTablaControl();
   updateMetrics();
+  triggerAutosave();
   showToast('Registro limpiado');
 }
 
@@ -9288,7 +9364,7 @@ async function _guardarEnHistorialPalets(oc, escaneadoPor) {
     
     // Enviar filas al GAS
     var filas = Object.values(filasAgrupadas);
-    filas.forEach(function(f){ f.ocId = oc.id || ''; }); // 24/11: col T ID PALET
+    filas.forEach(function(f){ f.ocId = oc.id || ''; f.at = Date.now(); }); // 24/11: col T ID PALET · 28/12: hora de la carga
     // 24/12 AGREGAR: cuánto había de ese artículo antes de sumar (el GAS lo compara con la hoja)
     if (window._agregarFin && window._agregarFin.id === oc.id) {
       var _agB = window._agregarFin.base;
@@ -10664,7 +10740,7 @@ function _normFechaHist(v) {
 function _enviarHistPalet(filas) {
   return fetch(GAS_URL, { method: 'POST', body: JSON.stringify({ accion: 'guardarHistorialPalets', filas: filas }) })
     .then(function(r) { return r.json(); })
-    .then(function(d) { return d && d.ok ? 'ok' : (d && /lock ocupado/.test(String(d.error || d.msg || d.message || JSON.stringify(d))) ? 'rechazo' : 'duda'); })
+    .then(function(d) { return d && d.ok ? (d.data === 'editado despues' ? 'editado' : 'ok') : (d && /lock ocupado/.test(String(d.error || d.msg || d.message || JSON.stringify(d))) ? 'rechazo' : 'duda'); })
     .catch(function() { return 'duda'; });
 }
 // envio (28/12) = resultado de _enviarHistPalet. Si no entró, "menos en la hoja" NO es una reposición: es lo agregado que falta.
@@ -10674,6 +10750,7 @@ async function _verificarHistorialPalet(filasEnviadas, intento, envio) {
   var esperas = [8000, 12000, 15000, 20000];
   await new Promise(function(r){ setTimeout(r, esperas[Math.min(intento, esperas.length - 1)]); });
   var _entro = envio ? await envio : 'ok';
+  if (_entro === 'editado') return true; // 28/12: un supervisor editó después de esta carga: vale lo del supervisor
   var data = null;
   try { data = await sheetsRead("'HISTORIAL DE PALETS'!A:T"); } catch (e) { data = null; }
   var faltantes = {};
@@ -10690,7 +10767,12 @@ async function _verificarHistorialPalet(filasEnviadas, intento, envio) {
       // COMPLETAR PALET es un artículo inventado: no se verifica (su fecha mal cargada, ej. "1-01", nunca coincide y daba NO CONFIRMADO falso)
       if (String(f.cod || '').trim().toUpperCase() === 'COMPLETAR') return;
       // Línea en 0: no mueve stock (16/11, caso IDI-C14 4251-02: daba NO CONFIRMADO falso)
-      if ((parseInt(f.cant, 10) || 0) === 0) return;
+      // 28/12: pero si el envío no entró y en la hoja sigue habiendo stock, ese 0 falta (editado a 0 con la planilla ocupada)
+      if ((parseInt(f.cant, 10) || 0) === 0) {
+        var _q0 = filasSheet.reduce(function(s, r) { return s + (String(r[0] || '').trim() === String(f.cod).trim() && (!f.lote || f.lote === '—' || _normLoteHist(r[7]) === _normLoteHist(f.lote)) ? (parseInt(r[4], 10) || 0) : 0); }, 0);
+        if (_q0 > 0 && _noEntro(f)) { faltantes[String(f.cod).trim()] = 'cant 0, lote ' + (f.lote || '—'); hayFaltantes = true; }
+        return;
+      }
       var idx = -1, idxBaja = -1;
       for (var i = 0; i < filasSheet.length; i++) {
         if (usadas[i]) continue;
@@ -10723,7 +10805,8 @@ async function _verificarHistorialPalet(filasEnviadas, intento, envio) {
   if (data && intento >= 2 && _entro !== 'rechazo') {
     filasSheet.forEach(function(r){
       var c = String(r[0] || '').trim();
-      if (faltantes[c] && !noReenviar[c] && (parseInt(r[4], 10) || 0) > 0) { noReenviar[c] = true; faltantes[c] += ', en la hoja hay otro dato: NO se reenvió'; }
+      // 28/12: si se cortó la red y la hoja sigue igual que antes de guardar, se sigue reenviando (nadie la tocó)
+      if (faltantes[c] && !noReenviar[c] && (parseInt(r[4], 10) || 0) > 0 && !filasEnviadas.some(function(f) { return String(f.cod).trim() === c && _noEntro(f); })) { noReenviar[c] = true; faltantes[c] += ', en la hoja hay otro dato: NO se reenvió'; }
     });
   }
   // Detalle para el LOG: qué artículos no coincidieron (null = no se pudo leer HISTORIAL)
@@ -10737,17 +10820,24 @@ async function _verificarHistorialPalet(filasEnviadas, intento, envio) {
     // Reenviar TODAS las filas de cada código con problema (el GAS borra y reescribe por palet + código)
    console.log('[verif historial] reenviando códigos', Object.keys(faltantes), 'intento', intento);
     // Si no se sabe si entró, va SIN agregarBase: así el GAS aplica el candado y no revive algo repuesto en el medio
-    envio = _enviarHistPalet(_entro === 'rechazo' ? reenviar : reenviar.map(function(f) { var x = Object.assign({}, f); delete x.agregarBase; return x; }));
+    envio = _enviarHistPalet(reenviar.map(function(f) { var x = Object.assign({}, f, { reintento: true }); if (_entro !== 'rechazo') delete x.agregarBase; return x; }));
   }
   return _verificarHistorialPalet(filasEnviadas, intento + 1, envio);
 }
  
-async function _cargarStockFrescoPalet(ocId) {
+// 28/12: fecha de HISTORIAL (Date, AAAA-MM o MM/AAAA) → {anio, mes}; sin fecha válida ('—', '1-01') → vacíos
+function _mesAnioHist(v) {
+  var m = /^(\d{4})-(\d{2})/.exec(_normFechaHist(v));
+  return m ? { anio: m[1], mes: m[2] } : { anio: '', mes: '' };
+}
+// 28/12: paraEditar = lo llama Editar: además deja en _clasBaseSig lo que hay en la hoja (el GAS lo compara al guardar).
+// Devuelve 'ok' | 'nada' (palet sin finalizar y sin stock propio) | undefined (no se pudo leer)
+async function _cargarStockFrescoPalet(ocId, paraEditar) {
   try {
     var ordenes = loadOrdenes();
     var oc = ordenes.find(function(o){ return o.id === ocId; });
     // Solo aplica a palets finalizados — los pendientes/en proceso no tienen stock en HISTORIAL DE PALETS
-    if (!oc || !oc.esPalet || !oc.palet || oc.estadoManual !== 'finalizado') return;
+    if (!oc || !oc.esPalet || !oc.palet || (oc.estadoManual !== 'finalizado' && !paraEditar)) return;
     showToast('🔄 Actualizando stock del palet...');
 
     var url = GAS_URL + '?accion=leerRango&rango=' + encodeURIComponent("'HISTORIAL DE PALETS'!A:T");
@@ -10757,7 +10847,11 @@ async function _cargarStockFrescoPalet(ocId) {
 
     var paletNum = String(oc.palet || '').trim();
     var filas = data.data.filter(function(row){ return String(row[8]||'').trim() === paletNum; });
-        if (filas.length === 0) { showToast('⚠ Este palet no aparece en HISTORIAL DE PALETS'); return; }
+    if (filas.length === 0 && paraEditar && oc.estadoManual !== 'finalizado') return 'nada';
+    // 28/12: sin filas en la hoja: Editar abre en 0 si la O.C. ya estaba en 0 o terminó hace más de 10 min (antes, la carga puede estar en viaje)
+    var _vacioOk = paraEditar && (!(oc.lineas || []).some(function(l) { return (l.unidadesControladas || 0) > 0; }) ||
+      (Date.now() - Date.parse(oc.finalizadoAt || oc.savedAt || 0)) > 600000);
+    if (filas.length === 0 && !_vacioOk) { showToast('⚠ Este palet no aparece en HISTORIAL DE PALETS'); return; }
     // 24/12 SUMAR: la tabla (y Editar, que usa esta lista) lleva SOLO las filas de esta O.C.; lo de otras cargas va en un aviso.
     // Si no, Editar volvía a grabar lo ajeno con esta O.C. y duplicaba el stock.
     var _otras = {};
@@ -10767,6 +10861,19 @@ async function _cargarStockFrescoPalet(ocId) {
     });
     _paletOtrasCargas[ocId] = _otras;
     filas = filas.filter(function(row) { return !_filaDeOtraOC(row, ocId); });
+    var _sigEd = null;
+    if (paraEditar) {
+      var _stk = {}, _ubis = {}, _totEd = 0;
+      filas.forEach(function(row) {
+        var c = String(row[0] || '').trim(), u = parseInt(row[4], 10) || 0;
+        if (!c || u <= 0) return;
+        var lt = _normLoteHist(row[7]).toUpperCase(), ub = String(row[10] || '').trim();
+        _stk[c] = _stk[c] || {}; _stk[c][lt] = (_stk[c][lt] || 0) + u; _totEd += u;
+        if (ub && !/^[-–—]+$/.test(ub)) _ubis[ub] = (_ubis[ub] || 0) + 1;
+      });
+      if (oc.estadoManual !== 'finalizado' && !_totEd) return 'nada';
+      _sigEd = { id: ocId, stock: _stk, ubi: Object.keys(_ubis).sort(function(a, b) { return _ubis[b] - _ubis[a]; })[0] || '' };
+    }
 
     // Agrupar por Cod (misma lógica que abrirModalReposicion)
     var grupos = {}, ordenCods = [];
@@ -10787,18 +10894,25 @@ async function _cargarStockFrescoPalet(ocId) {
       if (grupo.rows.length > 1) {
         divisiones = grupo.rows.map(function(row) {
           var cant = parseInt(row[4],10)||0;
-          var fechaRaw = String(row[6]||'').trim();
-          var pf = fechaRaw.split('-');
-          return { cajas: Math.ceil(cant/upCaja), unidades: cant, lote: String(row[7]||'').trim(), mes: pf[1]||'', anio: pf[0]||'', cantReal: cant, tipoFecha: _tipoFechaHist(row[15]), contenedor: _contenedorPropioHist(row[9], oc) };
+          var pf = _mesAnioHist(row[6]);
+          return { cajas: Math.ceil(cant/upCaja), unidades: cant, lote: String(row[7]||'').trim(), mes: pf.mes, anio: pf.anio, cantReal: cant, tipoFecha: _tipoFechaHist(row[15]), contenedor: _contenedorPropioHist(row[9], oc) };
         }).filter(function(d){ return d.cantReal > 0; });
+        // 28/12: dos filas con el mismo lote, fecha y contenedor son una sola parte (si no, Editar no dejaba guardar)
+        divisiones = divisiones.reduce(function(acc, d) {
+          var ya = acc.find(function(x) { return _normLoteHist(x.lote).toUpperCase() === _normLoteHist(d.lote).toUpperCase() && x.mes === d.mes && x.anio === d.anio && x.contenedor === d.contenedor; });
+          if (!ya) { acc.push(d); return acc; }
+          ya.cantReal += d.cantReal; ya.unidades = ya.cantReal; ya.cajas = Math.ceil(ya.cantReal / upCaja); ya.tipoFecha = ya.tipoFecha || d.tipoFecha;
+          return acc;
+        }, []);
       }
            var primerRow = grupo.rows[0];
       var loteP = String(primerRow[7]||'').trim();
-      var pfP = _normFechaHist(primerRow[6]).split('-');
+      var pfP = _mesAnioHist(primerRow[6]);
+      if (!pfP.anio && !paraEditar) pfP = { anio: ocLinea.anio || '', mes: ocLinea.mes || '' }; // Editar: sin fecha en la hoja = no se inventa (el GAS deja la que había)
       return Object.assign({}, ocLinea, {
         cod: cod, desc: grupo.desc, cantUnidades: cantTotal,
         divisiones: divisiones, unidadesPorCaja: upCaja, cantCaja: upCaja,
-        lote: loteP || ocLinea.lote || '', fechaLote: _normFechaHist(primerRow[6]) || ocLinea.fechaLote || '', mes: pfP[1] || ocLinea.mes || '', anio: pfP[0] || ocLinea.anio || '',
+        lote: loteP || ocLinea.lote || '', fechaLote: _normFechaHist(primerRow[6]) || ocLinea.fechaLote || '', mes: pfP.mes, anio: pfP.anio, contenedorHist: _contenedorPropioHist(primerRow[9], oc),
         tipoFecha: _tipoFechaHist(primerRow[15]) || ocLinea.tipoFecha || ''
       });
     });
@@ -10828,6 +10942,8 @@ async function _cargarStockFrescoPalet(ocId) {
       var fresca = lineasFrescas.find(function(lf){ return String(lf.cod) === String(linea.cod); });
       // 24/12 SUMAR: el artículo está en el contenedor pero es todo de otra carga → de esta O.C. no queda nada
       if (!fresca && _otras[String(linea.cod).trim()]) { fresca = { cantUnidades: 0, divisiones: [], lote: linea.lote, fechaLote: linea.fechaLote, mes: linea.mes, anio: linea.anio }; }
+      // 28/12: en Editar manda HISTORIAL: si el artículo no está en la hoja hay 0 (antes traía lo viejo de la O.C. y al guardar lo revivía)
+      if (!fresca && paraEditar && (linea.unidadesControladas || 0) > 0) fresca = { cantUnidades: 0, divisiones: [], lote: linea.lote, fechaLote: linea.fechaLote, mes: linea.mes, anio: linea.anio };
       if (!fresca) return linea;
              var lineaDisplay = Object.assign({}, linea, {
           cantUnidades: fresca.cantUnidades,
@@ -10840,8 +10956,19 @@ async function _cargarStockFrescoPalet(ocId) {
         });
       // Borrar cantUnidadesAlEscaneo para que _uEspBase() use cantUnidades (stock fresco del Sheet)
       delete lineaDisplay.cantUnidadesAlEscaneo;
+      if (paraEditar) {
+        if (fresca.tipoFecha) lineaDisplay.tipoFecha = fresca.tipoFecha;
+        if (typeof fresca.contenedorHist !== 'undefined') lineaDisplay.contenedor = fresca.contenedorHist;
+        if (oc.estadoManual !== 'finalizado') { // en escaneo: lo escaneado sale de la hoja, lo esperado sigue siendo el de la O.C.
+          lineaDisplay.cantUnidades = linea.cantUnidades;
+          if (typeof linea.cantUnidadesAlEscaneo !== 'undefined') lineaDisplay.cantUnidadesAlEscaneo = linea.cantUnidadesAlEscaneo;
+        }
+        _igualarCajas(lineaDisplay);
+      }
       return lineaDisplay;
     });
+    if (_sigEd) { _sigEd.lineas = lineasParaMostrar; window._clasBaseSig = _sigEd; }
+    if (paraEditar && oc.estadoManual !== 'finalizado') return 'ok';
     // Guardar en caché para que renderOrdenes/renderReporteCompras no flashee con datos viejos
     _paletStockData[ocId] = lineasParaMostrar;
 
@@ -10860,6 +10987,7 @@ async function _cargarStockFrescoPalet(ocId) {
 
         _paletStockCargado[ocId] = true;
     showToast('✅ Stock actualizado');
+    return 'ok';
   } catch(e) {
        showToast('⚠ No se pudo actualizar, probá de nuevo');
   }
@@ -11909,15 +12037,22 @@ async function _editarConStockFresco(ocId) {
     if (!(await _ordenesFrescasC93())) return;
     oc = loadOrdenes().find(function(o){ return o.id === ocId; });
   }
-  if (oc && oc.esPalet && oc.estadoManual === 'finalizado') {
+  window._clasBaseSig = null;
+  // 28/12: también el palet que volvió a escaneo (ORDENES puede estar viejo y al guardar pisaba HISTORIAL)
+  if (oc && oc.esPalet && !oc.esReposicion && (oc.estadoManual === 'finalizado' ||
+      (oc.lineas || []).some(function(l) { return (l.unidadesControladas || 0) > 0 || _lineaRetiradaRep(l); }))) {
     delete _paletStockData[ocId];
-    await _cargarStockFrescoPalet(ocId);
-    if (!_paletStockData[ocId]) { showToast('⚠ No se pudo leer el stock actual. Probá de nuevo.'); return; }
+    var _rEd = await _cargarStockFrescoPalet(ocId, true);
+    if (_rEd !== 'ok' && _rEd !== 'nada') { showToast('⚠ No se pudo leer el stock actual. Probá de nuevo.'); return; }
   }
   abrirModalClasificar(ocId);
 }
+var _clasBase = null; // 28/12: lo que había en HISTORIAL al abrir Editar { stock: {cod: {lote: u}}, ubi, lineas }
 function abrirModalClasificar(ocId) {
   clasOcIdEditar   = ocId;
+  window._clasTok = (window._clasTok || 0) + 1; window._clasLeyendo = false; window._renombreHecho = '';
+  _clasBase = (ocId && window._clasBaseSig && window._clasBaseSig.id === ocId) ? window._clasBaseSig : null;
+  window._clasBaseSig = null;
   // 21/12 (errores lógica 4): foto de la O.C. al abrir, para no guardar encima si cambió mientras tanto
   window._clasChequeoFresco = null;
   window._clasHojaOrig = (ocId && _ordenesEnHoja) ? (_ordenesEnHoja[ocId] || null) : null;
@@ -11938,12 +12073,13 @@ function abrirModalClasificar(ocId) {
       document.getElementById('clas-fecha').value        = oc.fecha || '';
       document.getElementById('clas-responsable').value  = oc.responsable !== '—' ? oc.responsable : '';
       document.getElementById('clas-palet').value        = oc.palet !== '—' ? oc.palet : '';
-      document.getElementById('clas-ubicacion').value    = oc.ubicacion || '';
+      var _ubiEd = (_clasBase && _clasBase.ubi) || oc.ubicacion || ''; // 28/12: la ubicación del palet sale de HISTORIAL
+      document.getElementById('clas-ubicacion').value    = _ubiEd;
       document.getElementById('clas-obs').value          = oc.obs || '';
       selEstado(oc.estadoManual || 'pendiente');
       // Mostrar sección de líneas en modo edición
       document.getElementById('clas-lineas-zona').style.display = 'block';
-              _clasLineas = ((oc.estadoManual === 'finalizado' && _paletStockData[oc.id]) ? _paletStockData[oc.id] : (oc.lineas || [])).map(function(l){
+              _clasLineas = (_clasBase ? _clasBase.lineas : ((oc.estadoManual === 'finalizado' && _paletStockData[oc.id]) ? _paletStockData[oc.id] : (oc.lineas || []))).map(function(l){
         var c = Object.assign({}, l);
         if (c.divisiones && c.divisiones.length > 0) {
           var _up = parseInt(c.unidadesPorCaja || c.cantCaja || 1, 10) || 1;
@@ -11958,7 +12094,7 @@ function abrirModalClasificar(ocId) {
         return c;
       });
       _clasFirmasOrig = _firmasPorCod(_clasLineas);
-      _clasCabeceraOrig = _cabeceraPaletHist(oc);
+      _clasCabeceraOrig = _cabeceraPaletHist(Object.assign({}, oc, { ubicacion: _ubiEd }));
       _clasRenderLineas();
     }
   } else {
@@ -12024,6 +12160,16 @@ function _codsCambiadosEdicion(ocObj) {
   return cambiados;
 }
 
+// 28/12: casillero vacío o negativo = vuelve a lo que estaba (antes vacío se guardaba como 0 y borraba el stock)
+function _clasSet(idx, divIdx, campo, el) {
+  var l = _clasLineas[idx], d = divIdx >= 0 ? l.divisiones[divIdx] : null, v = parseInt(el.value, 10);
+  if (!(v >= 0)) { el.value = (d ? d.cantReal : l[campo]) || 0; return; }
+  el.value = v;
+  if (d) { d.cantReal = v; l.unidadesControladas = l.divisiones.reduce(function(s, x) { return s + (x.cantReal || 0); }, 0); return; }
+  l[campo] = v;
+  if (campo === 'cantUnidades') { l.cantUnidadesAlEscaneo = v; l.cajasEsperadas = Math.ceil(v / (l.cantCaja || 1)); }
+  else _igualarCajas(l);
+}
 function _clasRenderLineas() {
   var cont = document.getElementById('clas-lineas-tabla');
   if (!cont) return;
@@ -12064,8 +12210,7 @@ function _clasRenderLineas() {
           '<td style="padding:5px;"></td>' +
           '<td style="padding:5px; text-align:center;">' +
             '<input type="number" min="0" value="' + (div.cantReal||0) + '" ' +
-            'onchange="_clasLineas[' + idx + '].divisiones[' + divIdx + '].cantReal = parseInt(this.value)||0; ' +
-                      '_clasLineas[' + idx + '].unidadesControladas = _clasLineas[' + idx + '].divisiones.reduce(function(s,d){return s+(d.cantReal||0);},0);" ' +
+            'onchange="_clasSet(' + idx + ',' + divIdx + ',\'cantReal\',this)" ' +
             'style="width:70px; height:26px; font-size:12px; text-align:center;" />' +
           '</td>' +
           '<td></td>' +
@@ -12082,12 +12227,12 @@ function _clasRenderLineas() {
         '<td style="padding:5px; text-align:center; font-size:11px; color:var(--c-text2);">' + fechaDisplay + '</td>' +
         '<td style="padding:5px; text-align:center;">' +
           '<input type="number" min="0" value="' + (l.cantUnidades||0) + '" ' +
-          'onchange="_clasLineas[' + idx + '].cantUnidades=parseInt(this.value)||0; _clasLineas[' + idx + '].cantUnidadesAlEscaneo=parseInt(this.value)||0; _clasLineas[' + idx + '].cajasEsperadas=Math.ceil((parseInt(this.value)||0)/(_clasLineas[' + idx + '].cantCaja||1));" ' +
+          'onchange="_clasSet(' + idx + ',-1,\'cantUnidades\',this)" ' +
           'style="width:70px; height:26px; font-size:12px; text-align:center;" />' +
         '</td>' +
         '<td style="padding:5px; text-align:center;">' +
           '<input type="number" min="0" value="' + (l.unidadesControladas||0) + '" ' +
-          'onchange="_clasLineas[' + idx + '].unidadesControladas=parseInt(this.value)||0; _clasLineas[' + idx + '].cajasEscaneadas=Math.floor((parseInt(this.value)||0)/(_clasLineas[' + idx + '].cantCaja||1));" ' +
+          'onchange="_clasSet(' + idx + ',-1,\'unidadesControladas\',this)" ' +
           'style="width:70px; height:26px; font-size:12px; text-align:center;" />' +
         '</td>' +
         '<td style="padding:5px;"><button class="btn btn-sm btn-danger" style="padding:2px 6px;" onclick="clasQuitarLinea(' + idx + ')"><i class="ti ti-trash"></i></button></td>' +
@@ -12193,6 +12338,7 @@ async function _actualizarHistorialPaletsDesdeEdicion(oc) {
 }
 
 function cerrarModalClasificar() {
+  window._clasTok = (window._clasTok || 0) + 1; // 28/12: lo que estaba leyendo para guardar ya no guarda
   document.getElementById('modal-clasificar').classList.remove('open');
   document.getElementById('clas-col-map').style.display = 'none';
   document.getElementById('clas-archivo-nombre').style.display = 'none';
@@ -12267,7 +12413,26 @@ function clasRenderPreview() {
   document.getElementById('clas-preview').innerHTML = html;
 }
 
+// 28/12: Editar guarda PRIMERO en HISTORIAL y lee la respuesta. El GAS compara con lo que había al abrir (base) y, si ya
+// estaba grabado, contesta ok: repetir no hace daño. Devuelve {ok} | {cambio} | {error}
+async function _enviarEdicionHist(cuerpo) {
+  var ult = '';
+  for (var i = 0; i < 3; i++) {
+    if (i) await new Promise(function(r) { setTimeout(r, 3000); });
+    try {
+      var r = await Promise.race([
+        fetch(GAS_URL, { method: 'POST', body: JSON.stringify(cuerpo) }).then(function(x) { return x.json(); }),
+        new Promise(function(_, no) { setTimeout(function() { no(new Error('tardó demasiado')); }, 45000); })
+      ]);
+      if (r && r.ok) return { ok: true };
+      ult = String((r && r.error) || 'error');
+      if (ult.indexOf('CAMBIO') === 0) return { cambio: ult };
+    } catch (e) { ult = 'sin conexión'; }
+  }
+  return { error: ult };
+}
 function guardarClasificacion() {
+  if (window._clasGuardando) return;
   var al = document.getElementById('alert-clasificar');
   var nroProv    = document.getElementById('clas-nro-prov').value.trim();
   var proveedor  = document.getElementById('clas-proveedor').value.trim();
@@ -12290,8 +12455,9 @@ function guardarClasificacion() {
     if (window._clasLeyendo) return;
     window._clasLeyendo = true;
     showAlert(al, 'info', 'Revisando que nadie la haya cambiado…');
-    var _idChk = clasOcIdEditar;
+    var _idChk = clasOcIdEditar, _tokChk = window._clasTok;
     _ordenesFrescasC93().then(function(okF) {
+      if (_tokChk !== window._clasTok) return; // 28/12: cerró Editar o abrió otra O.C. mientras se leía
       window._clasLeyendo = false;
       if (!okF) { showAlert(al, 'err', 'No se pudo leer la hoja. No se guardó; probá de nuevo.'); return; }
       var _ahoraHoja = _ordenesEnHoja ? (_ordenesEnHoja[_idChk] || null) : null;
@@ -12324,23 +12490,29 @@ function guardarClasificacion() {
       if (_errPUe) { showAlert(al, 'err', _errPUe.replace(/<br>/g, ' ').replace(/<[^>]+>/g, '')); _alertaGrande('err', '⛔ NO SE GUARDÓ', _errPUe); return; }
     }
     var _viejoP = _ocPrevPalet ? String(_ocPrevPalet.palet || '—').trim() : '';
-    if (_ocPrevPalet && _ocPrevPalet.esPalet && _ocPrevPalet.estadoManual === 'finalizado' && _viejoP !== (palet || '—')) {
+    // 28/12: también sin finalizar (volvió a escaneo): si no, el stock quedaba con los dos nombres
+    if (_ocPrevPalet && _ocPrevPalet.esPalet && !_ocPrevPalet.esReposicion && (_ocPrevPalet.estadoManual === 'finalizado' || _viejoP !== '—') && _viejoP !== (palet || '—')) {
       var _claveRen = clasOcIdEditar + '|' + palet;
       if (window._renombreHecho !== _claveRen) {
         if (!palet || _viejoP === '—') { showAlert(al, 'err', 'Poné el nombre nuevo del palet.'); return; }
         if (!confirm('¿Renombrar el palet ' + _viejoP + ' → ' + palet + '?\n\nEl stock del palet pasa al nombre nuevo. Solo hacelo si el palet NO tiene una reposición en curso.')) return;
         if (window._renombrando) return;
         window._renombrando = true;
+        var _tokRen = window._clasTok, _idRen = clasOcIdEditar;
         showAlert(al, 'info', 'Renombrando ' + _viejoP + ' → ' + palet + '…');
         _prPost({ accion: 'renombrarPalet', ocId: clasOcIdEditar, viejo: _viejoP, nuevo: palet, usuario: (CURRENT_USER && CURRENT_USER.name) || '' })
           .then(function(r) {
             window._renombrando = false;
-            window._renombreHecho = _claveRen;
+            if (_tokRen === window._clasTok) {
+              window._renombreHecho = _claveRen;
+              window._clasChequeoFresco = { id: _idRen, t: Date.now() }; // el que cambió la O.C. fue este mismo renombre
+              if (_clasCabeceraOrig !== null) _clasCabeceraOrig = _clasCabeceraOrig.replace(/^[^|]*/, function() { return palet; });
+            }
             // La O.C. local también pasa al nombre nuevo (así la comparación de arriba ya no frena)
-            var _ords = loadOrdenes(), _o = _ords.find(function(o){ return o.id === clasOcIdEditar; });
+            var _ords = loadOrdenes(), _o = _ords.find(function(o){ return o.id === _idRen; });
             if (_o) { _o.palet = palet; if (String(_o.nro || '').trim() === _viejoP) _o.nro = palet; saveOrdenes(_ords); }
             showToast('✅ Palet renombrado: ' + _viejoP + ' → ' + palet + ' (' + (r && r.filas || 0) + ' filas)');
-            guardarClasificacion();
+            if (_tokRen === window._clasTok) guardarClasificacion(); else renderOrdenes();
           })
           .catch(function(e) {
             window._renombrando = false;
@@ -12400,28 +12572,8 @@ function guardarClasificacion() {
       itemsFueraOCConservado = existing.itemsFueraOC || [];
     }
     ordenes = ordenes.filter(function(o){ return o.id !== clasOcIdEditar; });
-
-    // Preservar el progreso de escaneo del operario en las líneas editadas.
-    // _clasLineas se cargó cuando el admin abrió el modal — si el operario
-    // escaneó mientras el modal estaba abierto, ocBase.lineas tiene el estado
-    // real (más reciente). Mergeamos campo a campo: el admin puede cambiar
-    // cantidades esperadas, descripción, etc.; el operario conserva lo escaneado.
-       if (_clasLineas.length > 0 && ocBase.lineas && ocBase.lineas.length > 0 && ocBase.estadoManual !== 'finalizado') {
-      _clasLineas = _clasLineas.map(function(linea) {
-        var actual = ocBase.lineas.find(function(l){ return String(l.cod) === String(linea.cod); });
-        if (!actual) return linea;
-        return Object.assign({}, linea, {
-          unidadesControladas:  actual.unidadesControladas  !== undefined ? actual.unidadesControladas  : linea.unidadesControladas,
-          cajasEscaneadas:      actual.cajasEscaneadas      !== undefined ? actual.cajasEscaneadas      : linea.cajasEscaneadas,
-          unidadesSueltas:      actual.unidadesSueltas      !== undefined ? actual.unidadesSueltas      : linea.unidadesSueltas,
-          divisiones:           actual.divisiones           || linea.divisiones,
-          cantUnidadesAlEscaneo:actual.cantUnidadesAlEscaneo!== undefined ? actual.cantUnidadesAlEscaneo: linea.cantUnidadesAlEscaneo,
-          fechaInicioEscaneo:   actual.fechaInicioEscaneo   || linea.fechaInicioEscaneo,
-          lote:                 actual.lote                 || linea.lote,
-          fechaLote:            actual.fechaLote            || linea.fechaLote,
-        });
-      });
-    }
+    // 28/12: sacado el 'conservar lo del operario': arriba ya se frena si la O.C. cambió, y acá se perdía en silencio
+    // la cantidad (ESP y ESC) que ponía el supervisor en una O.C. sin finalizar.
   }
 
   var ocObj = Object.assign({}, ocBase, {
@@ -12431,11 +12583,26 @@ function guardarClasificacion() {
     ubicacion: ubicacion || '',
     contenedor: ocBase.contenedor || '—', obs: obs,
     estadoManual: clasEstadoActual,
-    lineas: clasOcIdEditar && _clasLineas.length > 0 ? _clasLineas : lineasNuevas,
+    lineas: clasOcIdEditar && !clasTieneArchivo ? _clasLineas : lineasNuevas, // 28/12: también vacía (se quitó la última línea)
     registro: registroConservado,
     itemsFueraOC: itemsFueraOCConservado,
     savedAt: new Date().toISOString()
   });
+
+  // 28/12: en lo que se tocó, unidades y cajas de cada parte iguales a lo editado (quedaban las viejas)
+  if (clasOcIdEditar && _clasFirmasOrig) {
+    var _firmasAhora = _firmasPorCod(ocObj.lineas);
+    (ocObj.lineas || []).forEach(function(l) {
+      if (_firmasAhora[String(l.cod)] === _clasFirmasOrig[String(l.cod)]) return;
+      if (l.divisiones && l.divisiones.length > 0) {
+        var _upN = parseInt(l.unidadesPorCaja || l.cantCaja || 1, 10) || 1;
+        l.divisiones.forEach(function(d) { d.unidades = parseInt(d.cantReal, 10) || 0; d.cajas = Math.ceil(d.unidades / _upN); });
+        l.divisiones = l.divisiones.filter(function(d) { return d.unidades > 0; });
+        l.unidadesControladas = l.divisiones.reduce(function(s, d) { return s + d.unidades; }, 0);
+      }
+      _igualarCajas(l);
+    });
+  }
 
   // 16/12 (error 20): editar un palet FINALIZADO cambia la cantidad real (va al HISTORIAL), pero lo "controlado"
   // quedaba con el número viejo → la tarjeta mostraba a la vez "Finalizado" y "En progreso 0/1" + "+1 caja".
@@ -12445,7 +12612,7 @@ function guardarClasificacion() {
     (ocObj.lineas || []).forEach(function(l) {
       var antes = (ocBase.lineas || []).find(function(x){ return String(x.cod) === String(l.cod); });
       var ctrl = l.unidadesControladas || 0;
-      if (ctrl > 0 && (!antes || (antes.unidadesControladas || 0) !== ctrl)) {
+      if (ctrl !== ((antes && antes.unidadesControladas) || 0)) { // 28/12: también cuando queda en 0
         l.cantUnidades = ctrl;
         l.cantUnidadesAlEscaneo = ctrl;
         if (l.cantCaja > 0) l.cajasEsperadas = Math.ceil(ctrl / l.cantCaja);
@@ -12472,21 +12639,24 @@ function guardarClasificacion() {
     }
   }
 
-  ordenes.unshift(ocObj);
-  saveOrdenes(ordenes);
-  _saveOrdenesToSheets(ordenes);
-  // Si es edición de palet (cualquier estado), sincronizar HISTORIAL DE PALETS
-  if (clasOcIdEditar && ocObj.esPalet) {
-    var _filasPaletEdit = [];
+  // Si es edición de palet, sincronizar HISTORIAL DE PALETS. 28/12: finalizado, o en escaneo si tiene stock en la hoja
+  var _filasPaletEdit = [];
+  if (clasOcIdEditar && ocObj.esPalet && !ocObj.esReposicion && (ocBase.estadoManual === 'finalizado' || _clasBase)) {
     var _fechaHoyEdit = new Date().toLocaleDateString('es-AR');
     var _codsCambiados = _codsCambiadosEdicion(ocObj);
+    var _baseDe = function(c) { return (_clasBase && _clasBase.stock[String(c).trim()]) || {}; };
+    // 28/12: artículo nuevo con unidades y sin lote: el GAS le ponía el lote de otra carga o quedaba sin lote (y después no se puede reponer)
+    var _sinLoteEd = _clasBase && (ocObj.lineas || []).find(function(l) {
+      return !(l.divisiones && l.divisiones.length > 0) && (l.unidadesControladas || 0) > 0 && (!l.lote || /^[-–—\s]+$/.test(String(l.lote))) && !Object.keys(_baseDe(l.cod)).length;
+    });
+    if (_sinLoteEd) { showAlert(al, 'err', 'El artículo ' + _sinLoteEd.cod + ' no tiene lote. Dejá ESC. en 0 y que el operario lo escanee.'); return; }
     (ocObj.lineas || []).forEach(function(l) {
       // Todas las líneas del mismo cod van juntas: el GAS borra palet|cod entero
       if (_codsCambiados && !_codsCambiados[String(l.cod)]) return;
       // Línea en 0 sin lote (agregada para escanear después): no va al historial,
       // así no crea filas en 0 ni pisa el stock que ese artículo ya tenga en el palet
       if (!(l.divisiones && l.divisiones.length > 0) && !((parseInt(l.unidadesControladas, 10) || 0) > 0) &&
-          (!l.lote || /^[-–—\s]+$/.test(String(l.lote)))) return;
+          (!l.lote || /^[-–—\s]+$/.test(String(l.lote))) && !Object.keys(_baseDe(l.cod)).length) return; // 28/12: si tenía stock sin lote, el 0 sí va
       var artDb = (db || []).find(function(a){ return String(a.cod).trim() === String(l.cod).trim(); }) || {};
       if (l.divisiones && l.divisiones.length > 0) {
         l.divisiones.forEach(function(div) {
@@ -12497,7 +12667,7 @@ function guardarClasificacion() {
             cod: l.cod || '—', desc: l.desc || '—',
             categoria: artDb.categoria || '—', marca: ocObj.proveedor || '—',
             marcaReal: artDb.marca || '—',
-            cant: div.cantReal || 0, un: 'UND',
+            cant: div.cantReal || 0, un: 'UND', tipoFecha: div.tipoFecha || '',
             fecha: fecha, lote: div.lote || '—',
             palet: ocObj.palet || '—', contenedor: div.contenedor || ocObj.contenedor || '—',
             ubicacion: ocObj.ubicacion || '—', observacion: ocObj.obs || '',
@@ -12513,7 +12683,7 @@ function guardarClasificacion() {
           cod: l.cod || '—', desc: l.desc || '—',
           categoria: artDb.categoria || '—', marca: ocObj.proveedor || '—',
           marcaReal: artDb.marca || '—',
-          cant: l.unidadesControladas || 0, un: 'UND',
+          cant: l.unidadesControladas || 0, un: 'UND', tipoFecha: l.tipoFecha || '',
           fecha: fechaL, lote: l.lote || '—',
           palet: ocObj.palet || '—', contenedor: l.contenedor || ocObj.contenedor || '—',
           ubicacion: ocObj.ubicacion || '—', observacion: ocObj.obs || '',
@@ -12524,7 +12694,7 @@ function guardarClasificacion() {
     });
     // Línea quitada en Editar de un palet finalizado: ese artículo pasa a 0 en
     // el historial (si no, seguía con stock). Queda amarillo en LOG DESCUENTOS.
-    if (ocBase.estadoManual === 'finalizado' && _clasFirmasOrig) {
+    if (_clasFirmasOrig) {
       var _codsQuedan = _firmasPorCod(ocObj.lineas);
       Object.keys(_clasFirmasOrig).forEach(function(c) {
         if (_codsQuedan[c]) return;
@@ -12541,28 +12711,52 @@ function guardarClasificacion() {
         });
       });
     }
-    if (_filasPaletEdit.length > 0) {
-      _filasPaletEdit.forEach(function(f){ f.ocId = ocObj.id || ''; }); // 24/11: col T ID PALET
-      fetch(GAS_URL, {
-        method: 'POST',
-        mode: 'no-cors',
-        body: JSON.stringify({ accion: 'guardarHistorialPalets', filas: _filasPaletEdit, origen: 'EDICION', editadoPor: (CURRENT_USER && CURRENT_USER.name) || '' }) // 14/12 (18/19)
+    _filasPaletEdit.forEach(function(f){ f.ocId = ocObj.id || ''; }); // 24/11: col T ID PALET
+    // 28/12: palet en escaneo: en ORDENES solo cambian las líneas que tocó el supervisor
+    if (ocBase.estadoManual !== 'finalizado' && _clasFirmasOrig) {
+      var _fEd = _firmasPorCod(ocObj.lineas);
+      ocObj.lineas = ocObj.lineas.map(function(l) {
+        var o = (ocBase.lineas || []).find(function(x) { return String(x.cod) === String(l.cod); });
+        return o && _fEd[String(l.cod)] === _clasFirmasOrig[String(l.cod)] && (o.cantUnidades || 0) === (l.cantUnidades || 0) ? o : l;
       });
-           _verificarHistorialPalet(_filasPaletEdit).catch(function(){});
     }
   }
-  // Limpiar caché de stock para que la vista refleje los datos nuevos inmediatamente
-  if (ocObj.id) {
+
+  var _esEdicion = !!clasOcIdEditar, _tokG = window._clasTok, _conArchivo = clasTieneArchivo ? lineasNuevas.length : 0;
+  var _terminar = function() {
+    var _ordFin = loadOrdenes();
+    if (_esEdicion) _ordFin = _ordFin.filter(function(o){ return o.id !== ocObj.id; });
+    _ordFin.unshift(ocObj);
+    saveOrdenes(_ordFin);
+    _saveOrdenesToSheets(_ordFin);
+    // Limpiar caché de stock para que la vista refleje los datos nuevos inmediatamente
     delete _paletStockData[ocObj.id];
     delete _paletStockCargado[ocObj.id];
-  }
-  updateBadgeOrdenes();
-  renderOrdenes();
-  cerrarModalClasificar();
+    updateBadgeOrdenes();
+    renderOrdenes();
+    if (_tokG === window._clasTok) cerrarModalClasificar();
+    showToast((_esEdicion ? 'O.C. actualizada' : 'O.C. guardada') + (_conArchivo > 0 ? ' · ' + _conArchivo + ' líneas importadas' : ''));
+  };
+  if (_filasPaletEdit.length === 0) { _terminar(); return; }
 
-  var msg = clasOcIdEditar ? 'O.C. actualizada' : 'O.C. guardada';
-  if (lineasNuevas.length > 0) msg += ' · ' + lineasNuevas.length + ' líneas importadas';
-  showToast(msg);
+  // 28/12: primero HISTORIAL (con respuesta) y recién después ORDENES. Si no entró, no cambia ninguna de las dos.
+  var _cuerpoEd = { accion: 'guardarHistorialPalets', filas: _filasPaletEdit, origen: 'EDICION', editadoPor: (CURRENT_USER && CURRENT_USER.name) || '' };
+  if (_clasBase) {
+    _cuerpoEd.base = {};
+    _filasPaletEdit.forEach(function(f) { _cuerpoEd.base[String(f.cod).trim()] = _clasBase.stock[String(f.cod).trim()] || {}; });
+    _cuerpoEd.ubicarTodo = _clasCabeceraOrig !== null && _clasCabeceraOrig.split('|')[1] !== _cabeceraPaletHist(ocObj).split('|')[1];
+  }
+  window._clasGuardando = true;
+  showAlert(al, 'info', 'Guardando el stock del palet…');
+  _enviarEdicionHist(_cuerpoEd).then(function(r) {
+    window._clasGuardando = false;
+    if (r.ok) { _terminar(); return; }
+    window._clasChequeoFresco = null;
+    if (_tokG === window._clasTok) showAlert(al, 'err', r.cambio ? 'El stock del palet cambió mientras lo editabas. No se guardó.' : 'No se guardó (' + r.error + ').');
+    _alertaGrande('err', '⛔ NO SE GUARDÓ', r.cambio
+      ? 'El stock del palet <b>' + escHtml(ocObj.palet) + '</b> <b>cambió mientras lo editabas</b>.<br><br>Cerrá, volvé a abrir <b>Editar</b> y hacé el cambio de nuevo.'
+      : 'La planilla no respondió al editar el palet <b>' + escHtml(ocObj.palet) + '</b>.<br><br>Tocá <b>Guardar</b> de nuevo.');
+  });
 }
 
 async function cambiarEstadoOC(ocId, nuevoEstado) {
@@ -13823,8 +14017,8 @@ function _checkSolicitudesEdicion(filasC, operarios) {
   operarios.forEach(function(op) {
     var filaIdx = op.filaAlerta - 1; // 0-indexed
     var valorC = (filasC[filaIdx] && filasC[filaIdx][0]) ? String(filasC[filaIdx][0]).trim() : '';
-    if (!valorC || valorC === 'VACIO' || valorC === '') {
-      // Sin solicitud activa: eliminar notificación si existía
+    if (!valorC.startsWith('SOLICITUD_EDICION')) {
+      // Sin solicitud activa (vacía o ya respondida por otro supervisor): eliminar notificación si existía
       var notif = document.getElementById('notif-edicion-' + op.filaAlerta);
       if (notif && _solicitudesEdicionVistas[op.filaAlerta]) {
         notif.remove();
@@ -13832,7 +14026,6 @@ function _checkSolicitudesEdicion(filasC, operarios) {
       }
       return;
     }
-    if (!valorC.startsWith('SOLICITUD_EDICION')) return;
     if (_solicitudesEdicionVistas[op.filaAlerta] === valorC) return; // ya mostrada
     _solicitudesEdicionVistas[op.filaAlerta] = valorC;
     var partes = valorC.split('|');
